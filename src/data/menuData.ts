@@ -1,5 +1,7 @@
+import { RESTAURANT_SETTINGS } from '../data/restaurantConfig';
 import type { MenuCategory, MenuItem, ModifierGroup, Order } from '../types/menu';
 import { nowTimeStr } from '../utils/id';
+import { createBatchPricingSnapshot } from '../utils/pricing';
 
 export const MODIFIER_GROUPS: ModifierGroup[] = [
   {
@@ -188,35 +190,50 @@ export const MENU_ITEMS: MenuItem[] = [
 export function createInitialDemoOrderForTable(tableId: string): Order[] {
   if (tableId !== 't_7') return [];
   const time = nowTimeStr();
+  const iso = new Date().toISOString();
+  const items = [
+    {
+      orderItemId: 'oi_demo_1',
+      cartItemId: 'ci_demo_1',
+      itemId: 'ff1',
+      name: 'برجر سهرانين خاص',
+      img: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?auto=format&fit=crop&w=400&q=80',
+      sizeName: 'دبل',
+      unitPrice: 175,
+      qty: 1,
+      status: 'preparing' as const,
+      statusUpdatedAt: time,
+      modifiers: [
+        { name: 'خبز بريوش', price: 0 },
+        { name: 'جبنة شيدر إضافية', price: 15 },
+      ],
+      note: 'بدون بصل',
+    },
+  ];
+
   return [
     {
       id: 'ORD-1001',
+      cycleId: 'cycle_t_7_demo',
       tableId: 't_7',
       createdAt: time,
+      createdAtIso: iso,
       status: 'preparing',
       couponCode: null,
       batches: [
         {
           id: 'B-1',
           batchNumber: 1,
+          idempotencyKey: 'idem_demo_b1',
           sentAt: time,
+          sentAtIso: iso,
           status: 'preparing',
-          items: [
-            {
-              cartItemId: 'ci_demo_1',
-              itemId: 'ff1',
-              name: 'برجر سهرانين خاص',
-              img: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?auto=format&fit=crop&w=400&q=80',
-              sizeName: 'دبل',
-              unitPrice: 175,
-              qty: 1,
-              modifiers: [
-                { name: 'خبز بريوش', price: 0 },
-                { name: 'جبنة شيدر إضافية', price: 15 },
-              ],
-              note: 'بدون بصل',
-            },
-          ],
+          items,
+          pricingSnapshot: createBatchPricingSnapshot(
+            items,
+            RESTAURANT_SETTINGS,
+            null
+          ),
         },
       ],
     },

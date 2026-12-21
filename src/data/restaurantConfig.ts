@@ -1,4 +1,11 @@
-import type { OrderStatusKey, OrderStatusMeta, RestaurantSettings, RestaurantTable } from '../types/menu';
+import type {
+  OrderItemStatusKey,
+  OrderItemStatusMeta,
+  OrderStatusKey,
+  OrderStatusMeta,
+  RestaurantSettings,
+  RestaurantTable,
+} from '../types/menu';
 
 export const ORDER_STATUSES: OrderStatusMeta[] = [
   { key: 'new', label: 'جديد', color: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
@@ -11,8 +18,20 @@ export const ORDER_STATUSES: OrderStatusMeta[] = [
   { key: 'cancelled', label: 'ملغي', color: 'bg-red-500/20 text-red-300 border-red-500/40' },
 ];
 
+export const ORDER_ITEM_STATUSES: OrderItemStatusMeta[] = [
+  { key: 'new', label: 'طلب جديد', color: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
+  { key: 'preparing', label: 'جاري التجهيز', color: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+  { key: 'unavailable', label: 'غير متوفر', color: 'bg-red-500/20 text-red-300 border-red-500/40' },
+  { key: 'ready', label: 'جاهز', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
+  { key: 'served', label: 'تم تقديمه', color: 'bg-teal-500/20 text-teal-300 border-teal-500/40' },
+];
+
 export function getStatusMeta(key: OrderStatusKey): OrderStatusMeta {
   return ORDER_STATUSES.find((s) => s.key === key) || ORDER_STATUSES[0];
+}
+
+export function getOrderItemStatusMeta(key: OrderItemStatusKey): OrderItemStatusMeta {
+  return ORDER_ITEM_STATUSES.find((s) => s.key === key) || ORDER_ITEM_STATUSES[0];
 }
 
 export const RESTAURANT_SETTINGS: RestaurantSettings = {
@@ -58,6 +77,7 @@ export const RESTAURANT_SETTINGS: RestaurantSettings = {
 export const DEFAULT_TABLES: RestaurantTable[] = [
   { id: 't_1', number: '1', name: 'طاولة 1 (صالة داخلية)', seats: 2, status: 'available' },
   { id: 't_3', number: '3', name: 'طاولة 3 (VIP)', seats: 6, status: 'reserved' },
+  { id: 't_5', number: '5', name: 'طاولة 5 (الصالة الرئيسية)', seats: 4, status: 'available' },
   { id: 't_7', number: '7', name: 'طاولة 7 (التراس)', seats: 4, status: 'occupied' },
   { id: 't_12', number: '12', name: 'طاولة 12 (الحديقة)', seats: 4, status: 'available' },
 ];

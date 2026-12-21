@@ -19,8 +19,9 @@ import { OrderStatusModal } from './components/modals/OrderStatusModal';
 import { WaiterModal } from './components/modals/WaiterModal';
 import { MENU_CATEGORIES, MENU_ITEMS, MODIFIER_GROUPS } from './data/menuData';
 import { RESTAURANT_SETTINGS, WAITER_COOLDOWN_MS } from './data/restaurantConfig';
+import { registerLocalTestBridge } from './services/externalUpdates';
 import {
-  loadTableSession,
+  loadTableSessionDetailed,
   saveTableSession,
   subscribeToTableStorage,
 } from './services/storage';
@@ -40,6 +41,7 @@ import { nowTimeStr, uid } from './utils/id';
 import {
   canAddItemsAfterBill,
   getOpenOrderForTable,
+  markNotificationsAsRead,
   markOrderAsBillRequested,
   sendCartAsOrderBatch,
 } from './utils/orders';
@@ -50,8 +52,13 @@ export default function App() {
   const tableResolution = useMemo(() => resolveTableFromUrl(), []);
   const table = tableResolution.table;
 
-  const [session, setSession] = useState<TableSessionState | null>(() =>
-    table ? loadTableSession(table.id) : null
+  const initialLoad = useMemo(
+    () => (table ? loadTableSessionDetailed(table.id) : null),
+    [table]
+  );
+
+  const [session, setSession] = useState<TableSessionState | null>(
+    () => initialLoad?.session ?? null
   );
 
   const [activeCategoryId, setActiveCategoryId] = useState<string | null>(null);
@@ -68,6 +75,9 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const submitTimerRef = useRef<number | null>(null);
+  // مفتاح idempotency مستقر لنفس عملية إرسال السلة لمنع تكرار الدفعة عند إعادة المحاولة
+  const pendingIdempotencyKeyRef = useRef<string | null>(null);
+  const submittingLockRef = useRef(false);
 
   const showToast = useCallback((message: string, icon = 'fa-circle-check') => {
     setToast({ message, icon, id: Date.now() });
@@ -76,8 +86,14 @@ export default function App() {
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 3200);
+    }, 3600);
   }, []);
+
+  useEffect(() => {
+    if (initialLoad?.loadError) {
+      showToast(initialLoad.loadError, 'fa-triangle-exclamation');
+    }
+  }, [initialLoad, showToast]);
 
   useEffect(() => {
     return () => {
@@ -98,29 +114,32 @@ export default function App() {
     });
   }, [table, showToast]);
 
+  useEffect(() => {
+    if (!table) return;
+    return registerLocalTestBridge(table.id, (nextSession, message) => {
+      setSession(nextSession);
+      if (message) {
+        showToast(message, 'fa-circle-exclamation');
+      }
+    });
+  }, [table, showToast]);
+
   const commitSession = useCallback(
     (updater: (prev: TableSessionState) => TableSessionState) => {
       setSession((prev) => {
         if (!prev) return prev;
         const next = updater(prev);
         const saved = saveTableSession(next);
-        if (!saved) {
-          showToast('تعذر حفظ البيانات محلياً', 'fa-triangle-exclamation');
+        if (!saved.ok) {
+          showToast(
+            saved.error ?? 'تعذر حفظ بيانات الزائر محلياً',
+            'fa-triangle-exclamation'
+          );
         }
         return next;
       });
     },
     [showToast]
-  );
-
-  const pushLocalNotification = useCallback(
-    (prev: TableSessionState, message: string) => ({
-      id: uid('notif'),
-      message,
-      createdAt: nowTimeStr(),
-      read: false,
-    }),
-    []
   );
 
   if (!table || !session) {
@@ -140,6 +159,10 @@ export default function App() {
     RESTAURANT_SETTINGS,
     session.activeCouponCode
   );
+
+  const resetPendingIdempotencyKey = () => {
+    pendingIdempotencyKeyRef.current = null;
+  };
 
   const handleOpenCategory = (categoryId: string) => {
     setActiveCategoryId(categoryId);
@@ -177,6 +200,7 @@ export default function App() {
   };
 
   const handleSaveItemToCart = (entry: CartItem, isEditing: boolean) => {
+    resetPendingIdempotencyKey();
     commitSession((prev) => ({
       ...prev,
       cart: upsertCartItem(
@@ -202,6 +226,7 @@ export default function App() {
   };
 
   const handleChangeCartQty = (cartItemId: string, delta: number) => {
+    resetPendingIdempotencyKey();
     commitSession((prev) => {
       const nextCart = changeCartItemQty(prev.cart, cartItemId, delta);
       if (nextCart.length === 0) {
@@ -212,6 +237,7 @@ export default function App() {
   };
 
   const handleRemoveCartItem = (cartItemId: string) => {
+    resetPendingIdempotencyKey();
     commitSession((prev) => {
       const nextCart = removeCartItemById(prev.cart, cartItemId);
       if (nextCart.length === 0) {
@@ -229,15 +255,17 @@ export default function App() {
       showToast('كود الخصم غير صالح أو منتهي', 'fa-circle-xmark');
       return false;
     }
+    resetPendingIdempotencyKey();
     commitSession((prev) => ({
       ...prev,
       activeCouponCode: found.code,
     }));
-    showToast(`تم تطبيق كود الخصم: ${found.code}`);
+    showToast(`تم تطبيق كود الخصم للدفعة القادمة: ${found.code}`);
     return true;
   };
 
   const handleRemoveCoupon = () => {
+    resetPendingIdempotencyKey();
     commitSession((prev) => ({
       ...prev,
       activeCouponCode: null,
@@ -245,7 +273,7 @@ export default function App() {
   };
 
   const handleConfirmSendOrder = () => {
-    if (isSubmittingOrder) return;
+    if (submittingLockRef.current || isSubmittingOrder) return;
     if (session.cart.length === 0) {
       showToast('لا يمكن إرسال طلب فارغ', 'fa-circle-exclamation');
       return;
@@ -272,57 +300,93 @@ export default function App() {
       return;
     }
 
+    const idempotencyKey =
+      pendingIdempotencyKeyRef.current ?? uid(`idem_${table.id}`);
+    pendingIdempotencyKeyRef.current = idempotencyKey;
+
+    submittingLockRef.current = true;
     setIsSubmittingOrder(true);
+
     submitTimerRef.current = window.setTimeout(() => {
       let sentOrderId = '';
       let sentBatchNumber = 1;
+      let wasDuplicate = false;
 
       commitSession((prev) => {
         const result = sendCartAsOrderBatch(
-          prev.orders,
+          prev,
           table.id,
           prev.cart,
-          prev.activeCouponCode
+          prev.activeCouponCode,
+          RESTAURANT_SETTINGS,
+          idempotencyKey
         );
+
+        if (result.duplicate) {
+          wasDuplicate = true;
+          return prev;
+        }
+
+        if (result.blockedReason || !result.order || !result.batch) {
+          return prev;
+        }
+
         sentOrderId = result.order.id;
-        sentBatchNumber = result.order.batches.length;
+        sentBatchNumber = result.batch.batchNumber;
+
         return {
           ...prev,
           orders: result.orders,
           activeOrderId: result.order.id,
           cart: [],
           billRequested: result.order.status === 'bill_requested',
+          processedIdempotencyKeys: result.processedIdempotencyKeys,
           unreadNotifications: [
-            pushLocalNotification(
-              prev,
-              `تم تسجيل الدفعة #${sentBatchNumber} ضمن الطلب ${sentOrderId} محلياً.`
-            ),
+            {
+              id: uid('notif'),
+              type: 'order_batch',
+              orderId: result.order.id,
+              batchId: result.batch.id,
+              message: `تم تسجيل الدفعة #${sentBatchNumber} ضمن الفاتورة ${sentOrderId} محلياً.`,
+              createdAt: nowTimeStr(),
+              read: false,
+            },
             ...prev.unreadNotifications,
           ],
         };
       });
 
+      submittingLockRef.current = false;
       setIsSubmittingOrder(false);
-      setIsCartOpen(false);
-      showToast(
-        `تم تسجيل الدفعة #${sentBatchNumber} في الطلب المفتوح ${sentOrderId} (محاكاة محلية)`,
-        'fa-circle-check'
-      );
+
+      if (wasDuplicate) {
+        showToast('تم منع تكرار إرسال الدفعة نفسها', 'fa-shield-halved');
+        return;
+      }
+
+      if (sentOrderId) {
+        pendingIdempotencyKeyRef.current = null;
+        setIsCartOpen(false);
+        showToast(
+          `تم تسجيل الدفعة #${sentBatchNumber} في الفاتورة ${sentOrderId} (محاكاة محلية)`,
+          'fa-circle-check'
+        );
+      }
     }, 350);
   };
 
   const handleOpenOrderStatus = () => {
     if (!openOrder) return;
     setIsOrderStatusOpen(true);
-    if (session.unreadNotifications.some((n) => !n.read)) {
-      commitSession((prev) => ({
-        ...prev,
-        unreadNotifications: prev.unreadNotifications.map((n) => ({
-          ...n,
-          read: true,
-        })),
-      }));
-    }
+  };
+
+  const handleAcknowledgeNotification = (notificationId: string) => {
+    commitSession((prev) => ({
+      ...prev,
+      unreadNotifications: markNotificationsAsRead(prev.unreadNotifications, {
+        ids: [notificationId],
+      }),
+    }));
   };
 
   const handleOpenBill = () => {
@@ -335,20 +399,39 @@ export default function App() {
 
   const handleConfirmBillRequest = () => {
     if (!openOrder) return;
-    commitSession((prev) => ({
-      ...prev,
-      orders: markOrderAsBillRequested(prev.orders, openOrder.id),
-      billRequested: true,
-      unreadNotifications: [
-        pushLocalNotification(
-          prev,
-          `تم تسجيل طلب الفاتورة للطلب ${openOrder.id} محلياً.`
-        ),
-        ...prev.unreadNotifications,
-      ],
-    }));
+    let alreadyReq = false;
+
+    commitSession((prev) => {
+      const result = markOrderAsBillRequested(prev.orders, openOrder.id);
+      if (result.alreadyRequested) {
+        alreadyReq = true;
+        return prev;
+      }
+      return {
+        ...prev,
+        orders: result.orders,
+        billRequested: true,
+        billRequestedAt: result.billRequestedAt,
+        unreadNotifications: [
+          {
+            id: uid('notif'),
+            type: 'bill_requested',
+            orderId: openOrder.id,
+            message: `تم تسجيل طلب الفاتورة للطلب ${openOrder.id} محلياً.`,
+            createdAt: nowTimeStr(),
+            read: false,
+          },
+          ...prev.unreadNotifications,
+        ],
+      };
+    });
+
     setIsBillOpen(false);
-    showToast('تم تسجيل طلب الفاتورة محلياً (محاكاة تجريبية)', 'fa-receipt');
+    if (alreadyReq) {
+      showToast('تم إرسال طلب الفاتورة بالفعل لهذه الطاولة', 'fa-circle-info');
+    } else {
+      showToast('تم تسجيل طلب الفاتورة محلياً (محاكاة تجريبية)', 'fa-receipt');
+    }
   };
 
   const handleOpenWaiter = () => {
@@ -376,10 +459,13 @@ export default function App() {
         ...prev.waiterCalls,
       ],
       unreadNotifications: [
-        pushLocalNotification(
-          prev,
-          `تم تسجيل استدعاء النادل (${reason}) محلياً.`
-        ),
+        {
+          id: uid('notif'),
+          type: 'waiter_call',
+          message: `تم تسجيل استدعاء النادل (${reason}) محلياً.`,
+          createdAt: nowTimeStr(),
+          read: false,
+        },
         ...prev.unreadNotifications,
       ],
     }));
@@ -403,9 +489,11 @@ export default function App() {
             table={table}
             openOrder={openOrder}
             settings={RESTAURANT_SETTINGS}
+            unreadNotifications={session.unreadNotifications}
             onOpenOrderStatus={handleOpenOrderStatus}
             onOpenWaiter={handleOpenWaiter}
             onOpenBill={handleOpenBill}
+            onAcknowledgeNotification={handleAcknowledgeNotification}
           />
 
           <SearchBar
@@ -476,8 +564,10 @@ export default function App() {
         order={openOrder}
         table={table}
         settings={RESTAURANT_SETTINGS}
+        notifications={session.unreadNotifications}
         onClose={() => setIsOrderStatusOpen(false)}
         onOpenBill={handleOpenBill}
+        onAcknowledgeNotification={handleAcknowledgeNotification}
       />
 
       <BillModal

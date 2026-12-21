@@ -14,6 +14,19 @@ export interface OrderStatusMeta {
   color: string;
 }
 
+export type OrderItemStatusKey =
+  | 'new'
+  | 'preparing'
+  | 'unavailable'
+  | 'ready'
+  | 'served';
+
+export interface OrderItemStatusMeta {
+  key: OrderItemStatusKey;
+  label: string;
+  color: string;
+}
+
 export type AfterBillPolicy = 'block' | 'warn_allow' | 'reopen_required';
 export type ServiceFeeType = 'percent' | 'fixed';
 export type DiscountType = 'percent' | 'fixed';
@@ -141,18 +154,51 @@ export interface CartItem {
   note: string;
 }
 
+export interface OrderBatchItem extends CartItem {
+  orderItemId: string;
+  status: OrderItemStatusKey;
+  statusUpdatedAt?: string;
+  unavailableReason?: string;
+}
+
+export interface FrozenPricingFeatures {
+  serviceFeeEnabled: boolean;
+  taxEnabled: boolean;
+  discountEnabled: boolean;
+  couponsEnabled: boolean;
+  showFeeBreakdownToCustomer: boolean;
+}
+
+export interface BatchPricingSnapshot {
+  couponCode: string | null;
+  couponType: DiscountType | null;
+  couponValue: number | null;
+  couponLabel: string | null;
+  pricing: PricingConfig;
+  features: FrozenPricingFeatures;
+  originalTotals: TotalsBreakdown;
+  currentTotals: TotalsBreakdown;
+}
+
 export interface OrderBatch {
   id: string;
   batchNumber: number;
+  idempotencyKey: string;
   sentAt: string;
+  sentAtIso: string;
   status: OrderStatusKey;
-  items: CartItem[];
+  items: OrderBatchItem[];
+  pricingSnapshot: BatchPricingSnapshot;
 }
 
 export interface Order {
   id: string;
+  cycleId: string;
   tableId: string;
   createdAt: string;
+  createdAtIso: string;
+  closedAt?: string;
+  billRequestedAt?: string;
   status: OrderStatusKey;
   couponCode: string | null;
   batches: OrderBatch[];
@@ -168,22 +214,42 @@ export interface WaiterCall {
   status: 'pending' | 'resolved';
 }
 
+export type LocalNotificationType =
+  | 'order_batch'
+  | 'item_unavailable'
+  | 'item_status'
+  | 'bill_requested'
+  | 'waiter_call'
+  | 'order_closed'
+  | 'info';
+
 export interface LocalNotification {
   id: string;
+  type: LocalNotificationType;
   message: string;
+  orderId?: string;
+  batchId?: string;
+  orderItemId?: string;
+  itemName?: string;
   createdAt: string;
   read: boolean;
+  readAt?: string;
 }
 
 export interface TableSessionState {
+  schemaVersion: number;
   tableId: string;
+  cycleId: string;
   activeOrderId: string | null;
   cart: CartItem[];
   activeCouponCode: string | null;
   orders: Order[];
+  orderHistory: Order[];
   waiterCalls: WaiterCall[];
   waiterCooldownUntil: number;
   billRequested: boolean;
+  billRequestedAt: string | null;
+  processedIdempotencyKeys: string[];
   unreadNotifications: LocalNotification[];
   lastUpdatedAt: string;
 }
@@ -197,6 +263,34 @@ export interface TotalsBreakdown {
   taxInclusive: boolean;
   grandTotal: number;
   showBreakdown: boolean;
+}
+
+export interface OrderTotalsSummary extends TotalsBreakdown {
+  excludedUnavailableTotal: number;
+  activeItemsCount: number;
+  unavailableItemsCount: number;
+  hasCouponApplied: boolean;
+  appliedCouponCodes: string[];
+}
+
+export interface StorageSaveResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface ExternalItemStatusUpdate {
+  orderId: string;
+  batchId: string;
+  orderItemId: string;
+  status: OrderItemStatusKey;
+  reason?: string;
+  updatedAt?: string;
+}
+
+export interface ExternalOrderClosePayload {
+  orderId: string;
+  closedAt?: string;
+  newCycleId?: string;
 }
 
 export interface ToastMessage {

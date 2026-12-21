@@ -1,6 +1,7 @@
+import { getOrderItemStatusMeta } from '../../data/restaurantConfig';
 import type { Order, RestaurantSettings, RestaurantTable } from '../../types/menu';
 import { flattenOrderItems } from '../../utils/orders';
-import { calculateTotals } from '../../utils/pricing';
+import { calculateOrderTotals } from '../../utils/pricing';
 import { PriceBreakdown } from './PriceBreakdown';
 
 interface BillModalProps {
@@ -23,7 +24,7 @@ export function BillModal({
   if (!isOpen || !order) return null;
 
   const items = flattenOrderItems(order);
-  const totals = calculateTotals(items, settings, order.couponCode);
+  const totals = calculateOrderTotals(order, settings);
   const alreadyRequested = order.status === 'bill_requested';
 
   return (
@@ -52,21 +53,48 @@ export function BillModal({
             <span>السعر</span>
           </div>
           <div className="space-y-2 text-xs">
-            {items.map((it, idx) => (
-              <div
-                key={`${it.cartItemId}_${idx}`}
-                className="flex justify-between py-1.5 border-b border-white/5"
-              >
-                <span className="text-neutral-200">
-                  {it.name} {it.sizeName ? `(${it.sizeName})` : ''}{' '}
-                  <span className="text-gold/80">× {it.qty}</span>
-                </span>
-                <span className="text-gold-light font-bold">
-                  {it.unitPrice * it.qty} ج.م
-                </span>
-              </div>
-            ))}
+            {items.map((it, idx) => {
+              const isUnavailable = it.status === 'unavailable';
+              const im = getOrderItemStatusMeta(it.status);
+
+              return (
+                <div
+                  key={it.orderItemId || `${it.cartItemId}_${idx}`}
+                  className={`flex justify-between py-1.5 border-b border-white/5 gap-2 ${
+                    isUnavailable ? 'opacity-70' : ''
+                  }`}
+                >
+                  <span className="text-neutral-200 flex items-center flex-wrap gap-1.5">
+                    <span className={isUnavailable ? 'line-through text-neutral-400' : ''}>
+                      {it.name} {it.sizeName ? `(${it.sizeName})` : ''}{' '}
+                      <span className="text-gold/80">× {it.qty}</span>
+                    </span>
+                    {isUnavailable && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full border text-[9px] font-bold ${im.color}`}
+                      >
+                        {im.label}
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className={`font-bold shrink-0 ${
+                      isUnavailable
+                        ? 'line-through text-neutral-500'
+                        : 'text-gold-light'
+                    }`}
+                  >
+                    {it.unitPrice * it.qty} ج.م
+                  </span>
+                </div>
+              );
+            })}
           </div>
+          {totals.excludedUnavailableTotal > 0 && (
+            <div className="mt-3 px-2.5 py-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-[11px] text-red-200">
+              تم استبعاد الأصناف غير المتوفرة بقيمة {totals.excludedUnavailableTotal} ج.م من الإجمالي النهائي.
+            </div>
+          )}
         </div>
 
         <div className="p-4 border-t border-gold/25 bg-charcoal/90 space-y-2 text-xs">
@@ -74,7 +102,8 @@ export function BillModal({
             <PriceBreakdown
               totals={totals}
               settings={settings}
-              couponCode={order.couponCode}
+              couponCode={totals.hasCouponApplied ? totals.appliedCouponCodes[0] : null}
+              appliedCouponCodes={totals.appliedCouponCodes}
             />
           </div>
           <div className="gold-divider my-2">

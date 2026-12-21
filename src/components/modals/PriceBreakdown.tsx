@@ -4,12 +4,14 @@ interface PriceBreakdownProps {
   totals: TotalsBreakdown;
   settings: RestaurantSettings;
   couponCode: string | null;
+  appliedCouponCodes?: string[];
 }
 
 export function PriceBreakdown({
   totals,
   settings,
   couponCode,
+  appliedCouponCodes,
 }: PriceBreakdownProps) {
   const { pricing, features } = settings;
 
@@ -21,6 +23,13 @@ export function PriceBreakdown({
     );
   }
 
+  const couponText =
+    appliedCouponCodes && appliedCouponCodes.length > 0
+      ? `(${appliedCouponCodes.join('، ')})`
+      : couponCode
+        ? '(شامل الكوبون)'
+        : '';
+
   return (
     <>
       <div className="flex justify-between text-neutral-300">
@@ -30,7 +39,7 @@ export function PriceBreakdown({
 
       {totals.discountAmount > 0 && (
         <div className="flex justify-between text-emerald-300">
-          <span>الخصم {couponCode ? '(شامل الكوبون)' : ''}</span>
+          <span>الخصم {couponText}</span>
           <span className="font-semibold">- {totals.discountAmount} ج.م</span>
         </div>
       )}
