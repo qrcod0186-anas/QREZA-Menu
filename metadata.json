@@ -1,0 +1,6 @@
+{
+  "name": "QREZA Menu",
+  "description": "Standalone QREZA Smart Menu customer experience extracted from the prototype, preserving the original design, table QR session handling, and local-only ordering flows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
