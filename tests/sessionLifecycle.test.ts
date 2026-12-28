@@ -1476,28 +1476,41 @@ describe('الخروج الكامل إلى شاشة البداية "/" ومنع 
     });
     assert.equal(classifyExplicitSessionClosedError(extracted), 'session_closed');
 
-    // أخطاء عضوية الجلسة المسحوبة أو غير النشطة
-    assert.equal(
-      classifyExplicitSessionClosedError({
-        code: 'P0001',
-        message: 'customer membership revoked',
-      }),
-      'session_closed'
-    );
-    assert.equal(
-      classifyExplicitSessionClosedError({
-        code: 'P0001',
-        message: 'not an active session member',
-      }),
-      'session_closed'
-    );
-    assert.equal(
-      classifyExplicitSessionClosedError({
-        code: 'P0001',
-        message: 'session membership is not active',
-      }),
-      'session_closed'
-    );
+    // أخطاء عضوية جلسة الطاولة الصريحة فقط -> session_closed
+    for (const msg of [
+      'session membership revoked',
+      'table session membership is revoked',
+      'session customer membership ended',
+      'not an active session member',
+      'not an active table session member',
+      'session membership is not active',
+      'customer is not an active member of this table session',
+    ]) {
+      assert.equal(
+        classifyExplicitSessionClosedError({ code: 'P0001', message: msg }),
+        'session_closed',
+        `Expected session_closed for: "${msg}"`
+      );
+    }
+
+    // أخطاء عضوية عامة أو غير مرتبطة بجلسة الطاولة -> null (لا تؤدي للخروج)
+    for (const msg of [
+      'restaurant staff membership revoked',
+      'subscription membership inactive',
+      'organization membership revoked',
+      'loyalty membership ended',
+      'customer membership revoked',
+      'membership revoked',
+      'membership is not active',
+      'not an active member',
+      'not an active staff member',
+    ]) {
+      assert.equal(
+        classifyExplicitSessionClosedError({ code: 'P0001', message: msg }),
+        null,
+        `Expected null (must NOT exit) for: "${msg}"`
+      );
+    }
 
     // P0001 عام أو خطأ شبكة لا يتحول إلى إغلاق
     assert.equal(
