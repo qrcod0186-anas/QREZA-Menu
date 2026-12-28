@@ -917,6 +917,213 @@ describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلا
     clearDeviceQrTrace('qr_A', storage);
     assert.equal(loadDeviceQrTrace('qr_A', storage), null);
   });
+
+  it('Fail Closed: deviceTrace ended مع غياب endedMarker لنفس authUid يمنع join ويحفظ الأثر عبر Retry، والمسح الجديد يتجاوزه بعد نجاح الخادم فقط', async () => {
+    const storage = createMemoryStorage();
+    const qrSession = 'qr_trace_ended_no_marker';
+    const qrInvoice = 'qr_trace_invoice_ended_no_marker';
+
+    saveDeviceQrTrace(
+      {
+        qrPayload: qrSession,
+        lastAuthUid: 'anon-uid-1',
+        state: 'ended',
+        endedReason: 'session_closed',
+        updatedAt: Date.now(),
+      },
+      storage
+    );
+    saveDeviceQrTrace(
+      {
+        qrPayload: qrInvoice,
+        lastAuthUid: 'anon-uid-1',
+        state: 'ended',
+        endedReason: 'invoice_closed',
+        updatedAt: Date.now(),
+      },
+      storage
+    );
+
+    assert.equal(loadEndedSessionMarker(qrSession, 'anon-uid-1', storage), null);
+    assert.equal(loadEndedSessionMarker(qrInvoice, 'anon-uid-1', storage), null);
+
+    const calls: string[] = [];
+    const blockedRpc: ConnectSessionDependencies['rpc'] = async (fn) => {
+      calls.push(fn);
+      throw new Error(`join_or_create must NOT be called: ${fn}`);
+    };
+
+    // Refresh وRetry لا يتجاوزان ولا يمسحان الأثر (session_closed)
+    const first = await connectTableSession(qrSession, {
+      deps: makeBaseDeps({ storage, rpc: blockedRpc }),
+    });
+    const retry = await connectTableSession(qrSession, {
+      deps: makeBaseDeps({ storage, rpc: blockedRpc }),
+    });
+    assert.equal(first.session, null);
+    assert.equal(first.errorKind, 'session_closed');
+    assert.equal(retry.session, null);
+    assert.equal(retry.errorKind, 'session_closed');
+    assert.deepEqual(calls, []);
+    assert.equal(loadDeviceQrTrace(qrSession, storage)?.state, 'ended');
+
+    // invoice_closed بدون endedMarker
+    const invRes = await connectTableSession(qrInvoice, {
+      deps: makeBaseDeps({ storage, rpc: blockedRpc }),
+    });
+    assert.equal(invRes.session, null);
+    assert.equal(invRes.errorKind, 'invoice_closed');
+    assert.deepEqual(calls, []);
+    assert.equal(loadDeviceQrTrace(qrInvoice, storage)?.state, 'ended');
+
+    // فشل الخادم أثناء المسح الجديد لا يمسح أثر الانتهاء
+    const failedScan = await connectTableSession(qrSession, {
+      freshScanSignal: createCameraScanSignal(qrSession),
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => {
+          throw new Error('network error');
+        },
+      }),
+    });
+    assert.equal(failedScan.session, null);
+    assert.equal(failedScan.errorKind, 'network');
+    assert.equal(loadDeviceQrTrace(qrSession, storage)?.state, 'ended');
+
+    // نجاح المسح الفعلي الجديد يتجاوز الأثر وينضم/ينشئ الجلسة ويحدّث الأثر إلى active
+    const joinCalls: string[] = [];
+    const okScan = await connectTableSession(qrSession, {
+      freshScanSignal: createCameraScanSignal(qrSession),
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          joinCalls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't5', number: '5', service_status: 'open' },
+              session: { id: 'sess-after-scan', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+    assert.deepEqual(joinCalls, ['join_or_create_table_session_v1']);
+    assert.equal(okScan.session?.sessionId, 'sess-after-scan');
+    assert.equal(loadDeviceQrTrace(qrSession, storage)?.state, 'active');
+  });
+
+  it('Fail Closed: deviceTrace active مع غياب session_hint لنفس authUid لا يُعامل كأول زيارة ولا يستدعي join', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_trace_active_no_hint';
+    saveDeviceQrTrace(
+      {
+        qrPayload,
+        lastAuthUid: 'anon-uid-1',
+        state: 'active',
+        updatedAt: Date.now(),
+      },
+      storage
+    );
+
+    const calls: string[] = [];
+    const rpc: ConnectSessionDependencies['rpc'] = async (fn) => {
+      calls.push(fn);
+      throw new Error(`RPC must NOT be called automatically: ${fn}`);
+    };
+
+    const first = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({ storage, rpc }),
+    });
+    const retry = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({ storage, rpc }),
+    });
+
+    assert.equal(first.session, null);
+    assert.equal(first.isClosed, false);
+    assert.equal(first.errorKind, 'restore_unconfirmed');
+    assert.equal(first.error, RESTORE_UNCONFIRMED_USER_MESSAGE);
+    assert.equal(retry.session, null);
+    assert.equal(retry.errorKind, 'restore_unconfirmed');
+    assert.deepEqual(calls, []);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'active');
+
+    // رمز QR آخر بلا أي أثر محلي يُعامل كأول زيارة بشكل طبيعي
+    const otherQrCalls: string[] = [];
+    const otherQrResult = await connectTableSession('qr_fresh_other_table', {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          otherQrCalls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't9', number: '9', service_status: 'open' },
+              session: { id: 'sess-t9', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+    assert.deepEqual(otherQrCalls, ['join_or_create_table_session_v1']);
+    assert.equal(otherQrResult.session?.sessionId, 'sess-t9');
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'active');
+
+    // مسح QR فعلي جديد على نفس الرمز يتجاوز الأثر ويستعيد/ينضم للجلسة المفتوحة
+    const scanResult = await connectTableSession(qrPayload, {
+      freshScanSignal: createCameraScanSignal(qrPayload),
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'open' },
+            session: { id: 'sess-rejoined', status: 'open' },
+          },
+          error: null,
+        }),
+      }),
+    });
+    assert.equal(scanResult.session?.sessionId, 'sess-rejoined');
+  });
+
+  it('Fail Closed: deviceTrace ended يمنع حتى لو بقي session_hint قديم لنفس الهوية', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_trace_ended_with_stale_hint';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-stale', qrPayload, authUid: 'anon-uid-1' })
+    );
+    saveDeviceQrTrace(
+      {
+        qrPayload,
+        lastAuthUid: 'anon-uid-1',
+        state: 'ended',
+        endedReason: 'session_closed',
+        updatedAt: Date.now(),
+      },
+      storage
+    );
+
+    const calls: string[] = [];
+    const res = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          throw new Error(`No RPC should be called: ${fn}`);
+        },
+      }),
+    });
+
+    assert.equal(res.session, null);
+    assert.equal(res.errorKind, 'session_closed');
+    assert.deepEqual(calls, []);
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'ended');
+  });
 });
 
 describe('classifyRealtimeSessionEvent — رفض كلمة close العامة', () => {

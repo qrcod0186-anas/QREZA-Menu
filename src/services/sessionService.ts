@@ -776,6 +776,22 @@ export async function connectTableSession(
       };
     }
 
+    // منع الإنشاء التلقائي إذا أشار deviceQrTrace لنفس الهوية إلى انتهاء الجلسة
+    // حتى لو غابت علامة endedMarker المحلية
+    if (deviceTrace && deviceTrace.state === 'ended') {
+      const reason: EndedSessionReason = deviceTrace.endedReason ?? 'session_closed';
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: reason,
+        error: endedReasonToMessage(reason),
+        diagnostic: {
+          stage: 'restore',
+          rawMessage: 'Prior device QR trace indicates ended session',
+        },
+      };
+    }
+
     // 3ج) محاولة استعادة جلسة سابقة لنفس الهوية والـ QR إن وُجد تلميح محلي — Fail Closed على أي نتيجة غير مؤكدة
     if (hint && hint.authUid === authUid) {
       try {
@@ -874,6 +890,21 @@ export async function connectTableSession(
           diagnostic,
         };
       }
+    }
+
+    // 3د) إذا وُجد deviceQrTrace بحالة active لنفس الهوية ولكن session_hint مفقود:
+    //     لا نعتبر الزيارة أول زيارة ولا نستدعي join_or_create_table_session_v1 تلقائيًا
+    if (deviceTrace && deviceTrace.state === 'active') {
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: 'restore_unconfirmed',
+        error: RESTORE_UNCONFIRMED_USER_MESSAGE,
+        diagnostic: {
+          stage: 'restore',
+          rawMessage: 'Prior active device QR trace exists without session_hint',
+        },
+      };
     }
   }
 
