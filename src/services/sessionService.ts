@@ -154,6 +154,59 @@ const EXPLICIT_TABLE_CLOSED_PATTERNS: RegExp[] = [
   /الطاولة\s+(?:مغلقة|مقفولة)(?:\s+حالي[اًا]|\s+إداري[اًا])?/,
 ];
 
+const EXPLICIT_INVOICE_CLOSED_CODES = new Set([
+  'invoice_closed',
+  'invoice_already_closed',
+  'table_invoice_closed',
+  'bill_closed',
+  'bill_already_closed',
+  'err_invoice_closed',
+  'qreza_invoice_closed',
+]);
+
+const EXPLICIT_INVOICE_CLOSED_PATTERNS: RegExp[] = [
+  /\b(?:table[\s_-]+)?invoice[\s_-]+(?:is[\s_-]+|has[\s_-]+been[\s_-]+)?(?:already[\s_-]+)?(?:closed|settled|paid|finalized|ended)\b/i,
+  /\binvoice_status\s*[:=]\s*['"]?(?:closed|settled|paid|finalized)['"]?\b/i,
+  /\bbill[\s_-]+(?:is[\s_-]+|has[\s_-]+been[\s_-]+)?(?:already[\s_-]+)?(?:closed|settled|paid|finalized)\b/i,
+  /\b(?:table[\s_-]+)?bill\b[^.\n]{0,30}\b(?:already[\s_-]+)?closed\b/i,
+  /الفاتورة\s+(?:مغلقة|مقفولة|منتهية|مسددة|مدفوعة)/,
+  /تم\s+إغلاق\s+(?:الفاتورة|الحساب|فاتورة\s+الطاولة)/,
+  /حساب\s+الطاولة\s+(?:مغلق|مقفل|منتهي)/,
+];
+
+const EXPLICIT_SESSION_CLOSED_CODES = new Set([
+  'session_closed',
+  'session_already_closed',
+  'session_ended',
+  'session_expired',
+  'session_not_open',
+  'session_not_active',
+  'session_revoked',
+  'table_session_closed',
+  'table_session_ended',
+  'table_session_expired',
+  'table_session_not_open',
+  'table_session_revoked',
+  'err_session_closed',
+  'qreza_session_closed',
+]);
+
+const EXPLICIT_SESSION_CLOSED_PATTERNS: RegExp[] = [
+  /\b(?:table[\s_-]+)?session[\s_-]+(?:is[\s_-]+|has[\s_-]+(?:been[\s_-]+)?)?(?:already[\s_-]+)?(?:closed|ended|expired|terminated|finished|revoked)\b/i,
+  /\bsession_status\s*[:=]\s*['"]?(?:closed|ended|expired|revoked)['"]?\b/i,
+  /\b(?:table[\s_-]+)?session\b[^.\n]{0,40}\b(?:not[\s_-]+open|not[\s_-]+active|no[\s_-]+longer[\s_-]+(?:open|active))\b/i,
+  /\b(?:session|table)[\s_-]+membership[\s_-]+(?:is[\s_-]+)?(?:revoked|closed|ended|inactive)\b/i,
+  /\bmembership\b[^.\n]{0,30}\b(?:revoked|closed|ended)\b/i,
+  /انتهت\s+(?:جلسة\s+الطاولة|الجلسة)/,
+  /الجلسة\s+(?:مغلقة|مقفولة|منتهية|ملغاة)/,
+  /جلسة\s+الطاولة\s+(?:مغلقة|مقفولة|منتهية|غير\s+نشطة|غير\s+مفتوحة)/,
+  /تم\s+إغلاق\s+(?:الجلسة|جلسة\s+الطاولة)/,
+];
+
+// استبعاد أخطاء المصادقة/JWT/الشبكة من أن تُصنّف خطأً كإغلاق جلسة طاولة
+const AUTH_OR_INFRA_EXCLUSION_PATTERN =
+  /\b(?:auth[\s_-]+session|supabase[\s_-]+auth|jwt|refresh[\s_-]+token|access[\s_-]+token|anonymous[\s_-]+sign[\s_-]*ins?|websocket|network|fetch[\s_-]+failed|connection[\s_-]+closed|permission[\s_-]+denied)\b/i;
+
 function asObject(value: unknown): Record<string, unknown> | null {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -266,6 +319,103 @@ export function isExplicitTableClosedError(error: RpcErrorLike | null | undefine
   }
 
   return false;
+}
+
+/**
+ * تصنيف صريح لأخطاء RPC (بما فيها P0001) التي تؤكد إغلاق جلسة الطاولة أو فاتورتها.
+ * - لا يُعتبر P0001 وحده دليلًا على الإغلاق إطلاقًا.
+ * - يستبعد أخطاء إغلاق الطاولة الإداري، وأخطاء المصادقة/JWT/الشبكة/الصلاحيات/البطاقة/الأصناف.
+ */
+export function classifyExplicitSessionClosedError(
+  error: RpcErrorLike | null | undefined
+): EndedSessionReason | null {
+  if (!error || typeof error !== 'object') return null;
+  if (isExplicitTableClosedError(error)) return null;
+
+  const code = normalizeStatus(error.code);
+  const hint = normalizeStatus(error.hint);
+  const details = typeof error.details === 'string' ? error.details.trim() : '';
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+
+  // رفض أكواد الصلاحيات والمصادقة والشبكة القياسية مباشرةً
+  if (code === '42501' || code === '28000' || code === '28p01' || code === 'pgrst301') {
+    return null;
+  }
+
+  // استبعاد نصوص المصادقة أو البنية التحتية قبل فحص الأنماط النصية
+  if (
+    AUTH_OR_INFRA_EXCLUSION_PATTERN.test(message) ||
+    AUTH_OR_INFRA_EXCLUSION_PATTERN.test(details)
+  ) {
+    return null;
+  }
+
+  if (code && EXPLICIT_INVOICE_CLOSED_CODES.has(code)) return 'invoice_closed';
+  if (hint && EXPLICIT_INVOICE_CLOSED_CODES.has(hint)) return 'invoice_closed';
+  if (code && EXPLICIT_SESSION_CLOSED_CODES.has(code)) return 'session_closed';
+  if (hint && EXPLICIT_SESSION_CLOSED_CODES.has(hint)) return 'session_closed';
+
+  if (details) {
+    const normDetails = details.toLowerCase();
+    if (EXPLICIT_INVOICE_CLOSED_CODES.has(normDetails)) return 'invoice_closed';
+    if (EXPLICIT_SESSION_CLOSED_CODES.has(normDetails)) return 'session_closed';
+    try {
+      const parsed = JSON.parse(details) as Record<string, unknown>;
+      const parsedCode = readNormalizedStatus(parsed, [
+        'error_code',
+        'code',
+        'reason',
+      ]);
+      const parsedInvoiceStatus = readNormalizedStatus(parsed, ['invoice_status']);
+      const parsedSessionStatus = readNormalizedStatus(parsed, ['session_status']);
+      const parsedTableStatus = readNormalizedStatus(parsed, [
+        'table_service_status',
+        'service_status',
+      ]);
+
+      if (parsedTableStatus === 'closed') return null;
+      if (
+        (parsedCode && EXPLICIT_INVOICE_CLOSED_CODES.has(parsedCode)) ||
+        parsedInvoiceStatus === 'closed' ||
+        parsedInvoiceStatus === 'settled' ||
+        parsedInvoiceStatus === 'paid'
+      ) {
+        return 'invoice_closed';
+      }
+      if (
+        (parsedCode && EXPLICIT_SESSION_CLOSED_CODES.has(parsedCode)) ||
+        parsedSessionStatus === 'closed' ||
+        parsedSessionStatus === 'ended' ||
+        parsedSessionStatus === 'expired' ||
+        parsedSessionStatus === 'revoked'
+      ) {
+        return 'session_closed';
+      }
+    } catch {
+      // ليست بنية JSON؛ نتابع فحص الأنماط النصية الصريحة فقط
+    }
+
+    if (EXPLICIT_INVOICE_CLOSED_PATTERNS.some((re) => re.test(details))) {
+      return 'invoice_closed';
+    }
+    if (EXPLICIT_SESSION_CLOSED_PATTERNS.some((re) => re.test(details))) {
+      return 'session_closed';
+    }
+  }
+
+  if (message) {
+    const normMessage = message.toLowerCase();
+    if (EXPLICIT_INVOICE_CLOSED_CODES.has(normMessage)) return 'invoice_closed';
+    if (EXPLICIT_SESSION_CLOSED_CODES.has(normMessage)) return 'session_closed';
+    if (EXPLICIT_INVOICE_CLOSED_PATTERNS.some((re) => re.test(message))) {
+      return 'invoice_closed';
+    }
+    if (EXPLICIT_SESSION_CLOSED_PATTERNS.some((re) => re.test(message))) {
+      return 'session_closed';
+    }
+  }
+
+  return null;
 }
 
 export function isTableAdministrativelyClosed(
@@ -803,9 +953,31 @@ export async function connectTableSession(
         );
 
         if (restoreError) {
-          // خطأ غير مؤكد / شبكة / صلاحيات أثناء الاستعادة:
-          // لا نحفظ علامة انتهاء خاطئة ولا ننشئ جلسة جديدة تلقائيًا
           const diagnostic = createDiagnostic('restore', restoreError);
+          if (isExplicitTableClosedError(restoreError)) {
+            clearSessionHint(qrPayload, storage);
+            return {
+              session: null,
+              isClosed: true,
+              errorKind: 'table_closed',
+              error: TABLE_CLOSED_USER_MESSAGE,
+              diagnostic,
+            };
+          }
+          const explicitClosedReason = classifyExplicitSessionClosedError(restoreError);
+          if (explicitClosedReason) {
+            clearSessionHint(qrPayload, storage);
+            markSessionEnded(qrPayload, authUid, explicitClosedReason, storage);
+            return {
+              session: null,
+              isClosed: false,
+              errorKind: explicitClosedReason,
+              error: endedReasonToMessage(explicitClosedReason),
+              diagnostic,
+            };
+          }
+          // خطأ غير مؤكد / شبكة / صلاحيات / P0001 غير صريح أثناء الاستعادة:
+          // لا نحفظ علامة انتهاء خاطئة ولا ننشئ جلسة جديدة تلقائيًا
           return {
             session: null,
             isClosed: false,
@@ -931,7 +1103,19 @@ export async function connectTableSession(
           diagnostic,
         };
       }
-      // أخطاء الشبكة/المصادقة/الصلاحيات/RPC غير المؤكدة لا تنشئ علامة انتهاء خاطئة
+      const explicitClosedReason = classifyExplicitSessionClosedError(joinError);
+      if (explicitClosedReason) {
+        clearSessionHint(qrPayload, storage);
+        markSessionEnded(qrPayload, authUid, explicitClosedReason, storage);
+        return {
+          session: null,
+          isClosed: false,
+          errorKind: explicitClosedReason,
+          error: endedReasonToMessage(explicitClosedReason),
+          diagnostic,
+        };
+      }
+      // أخطاء الشبكة/المصادقة/الصلاحيات/P0001 غير الصريحة لا تنشئ علامة انتهاء خاطئة
       return {
         session: null,
         isClosed: false,
@@ -970,6 +1154,17 @@ export async function connectTableSession(
         isClosed: false,
         errorKind: 'session_closed',
         error: SESSION_CLOSED_USER_MESSAGE,
+      };
+    }
+
+    if (normalizeStatus(session.invoiceStatus) === 'closed') {
+      clearSessionHint(qrPayload, storage);
+      markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: 'invoice_closed',
+        error: INVOICE_CLOSED_USER_MESSAGE,
       };
     }
 

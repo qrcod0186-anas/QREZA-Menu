@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  classifyExplicitSessionClosedError,
   clearDeviceQrTrace,
   clearEndedSessionMarker,
   connectTableSession,
@@ -23,6 +24,12 @@ import {
 } from '../src/services/sessionService.ts';
 import { classifyRealtimeSessionEvent } from '../src/services/realtimeService.ts';
 import { mapSharedInvoiceResponse } from '../src/services/orderRpcService.ts';
+import {
+  createForcedExitCoordinator,
+  getForcedRedirectReason,
+  QREZA_HOME_PATH,
+  SESSION_ENDED_REDIRECT_MESSAGE,
+} from '../src/utils/sessionExit.ts';
 import { resolveQrFromLocation } from '../src/utils/tableResolver.ts';
 
 function createMemoryStorage(): SessionStorageLike & { data: Map<string, string> } {
@@ -1180,5 +1187,265 @@ describe('اختبارات مساعدة: QR والفاتورة', () => {
       'sess-1'
     );
     assert.equal(inv.status, 'closed');
+  });
+});
+
+describe('التحويل الإجباري للرئيسية وتصنيف P0001 الصريح عند إغلاق الجلسة/الفاتورة', () => {
+  it('1. إغلاق الجلسة المؤكد (استجابة أو P0001 صريح) يفرض التحويل للرئيسية ويحفظ الآثار المحلية', async () => {
+    // 1أ) P0001 صريح في restore_session_customer_v1
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_p0001_session_closed';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-closed', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const res = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: null,
+            error: { code: 'P0001', message: 'Table session is closed' },
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(res.session, null);
+    assert.equal(res.errorKind, 'session_closed');
+    assert.equal(getForcedRedirectReason(res.errorKind), 'session_closed');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage)?.reason, 'session_closed');
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'ended');
+
+    // Refresh وRetry لا ينشئان جلسة جديدة بعد الإغلاق
+    calls.length = 0;
+    const afterRefresh = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          throw new Error(`Unexpected RPC call after closure: ${fn}`);
+        },
+      }),
+    });
+    assert.deepEqual(calls, []);
+    assert.equal(getForcedRedirectReason(afterRefresh.errorKind), 'session_closed');
+
+    // 1ب) التحقق من أن '/' هي الصفحة الرئيسية الفعلية
+    const homeRes = resolveQrFromLocation(QREZA_HOME_PATH, '');
+    assert.equal(homeRes.mode, 'live');
+    assert.equal(homeRes.qrPayload, null);
+    assert.equal(homeRes.reason, 'missing');
+  });
+
+  it('2. إغلاق الفاتورة المؤكد (P0001 صريح في restore/join أو invoiceStatus=closed في join) يفرض التحويل للرئيسية', async () => {
+    const storage1 = createMemoryStorage();
+    const qr1 = 'qr_p0001_invoice_closed';
+    storage1.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qr1)}`,
+      JSON.stringify({ sessionId: 'sess-inv', qrPayload: qr1, authUid: 'anon-uid-1' })
+    );
+
+    const res1 = await connectTableSession(qr1, {
+      deps: makeBaseDeps({
+        storage: storage1,
+        rpc: async () => ({
+          data: null,
+          error: { code: 'P0001', message: 'Invoice is already closed' },
+        }),
+      }),
+    });
+
+    assert.equal(res1.errorKind, 'invoice_closed');
+    assert.equal(getForcedRedirectReason(res1.errorKind), 'invoice_closed');
+    assert.equal(loadEndedSessionMarker(qr1, 'anon-uid-1', storage1)?.reason, 'invoice_closed');
+    assert.equal(loadDeviceQrTrace(qr1, storage1)?.endedReason, 'invoice_closed');
+
+    // join يرجع invoice.status = CLOSED
+    const storage2 = createMemoryStorage();
+    const qr2 = 'qr_join_invoice_closed';
+    const res2 = await connectTableSession(qr2, {
+      deps: makeBaseDeps({
+        storage: storage2,
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'OPEN' },
+            session: { id: 'sess-2', status: 'OPEN' },
+            invoice: { id: 'inv-2', status: 'CLOSED' },
+          },
+          error: null,
+        }),
+      }),
+    });
+
+    assert.equal(res2.errorKind, 'invoice_closed');
+    assert.equal(getForcedRedirectReason(res2.errorKind), 'invoice_closed');
+    assert.equal(loadEndedSessionMarker(qr2, 'anon-uid-1', storage2)?.reason, 'invoice_closed');
+    assert.equal(loadDeviceQrTrace(qr2, storage2)?.state, 'ended');
+  });
+
+  it('3. خطأ P0001 غير الصريح أو أخطاء Auth/الصلاحيات/البطاقة/الأصناف لا تُصنف إغلاقًا ولا تؤدي للتحويل', async () => {
+    const nonCloseErrors = [
+      { code: 'P0001', message: 'Unexpected server error' },
+      { code: 'P0001', message: 'connection closed' },
+      { code: 'P0001', message: 'card inactive' },
+      { code: 'P0001', message: 'menu item archived' },
+      { code: 'P0001', message: 'token ended' },
+      { code: 'P0001', message: 'invalid QR token' },
+      { code: 'P0001', message: 'Auth session expired' },
+      { code: 'P0001', message: 'JWT expired' },
+      { code: 'P0001', message: 'permission denied' },
+      { code: '42501', message: 'permission denied for function restore_session_customer_v1' },
+      { code: 'PGRST301', message: 'JWT expired' },
+      { code: 'TABLE_CLOSED', message: 'Table is closed' },
+      { code: 'P0001', message: 'Table is closed', details: '{"table_service_status":"closed"}' },
+    ];
+
+    for (const err of nonCloseErrors) {
+      assert.equal(
+        classifyExplicitSessionClosedError(err),
+        null,
+        `Should NOT classify as session/invoice closure: ${JSON.stringify(err)}`
+      );
+    }
+
+    // التحقق من connectTableSession مع P0001 غير صريح
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_p0001_generic';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-g', qrPayload, authUid: 'anon-uid-1' })
+    );
+    const genericRes = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => ({
+          data: null,
+          error: { code: 'P0001', message: 'Something went wrong' },
+        }),
+      }),
+    });
+
+    assert.equal(genericRes.errorKind, 'rpc_error');
+    assert.equal(getForcedRedirectReason(genericRes.errorKind), null);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+    assert.equal(loadDeviceQrTrace(qrPayload, storage), null);
+  });
+
+  it('4. خطأ الشبكة لا يؤدي إلى التحويل للرئيسية ولا يحفظ علامة انتهاء', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_net_err_no_redirect';
+    const res = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => {
+          throw new Error('fetch failed: network down');
+        },
+      }),
+    });
+
+    assert.equal(res.errorKind, 'network');
+    assert.equal(getForcedRedirectReason(res.errorKind), null);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('5-6. نصوص P0001 الصريحة باللغة العربية والإنجليزية وحقول JSON في details تُصنف بدقة، والمسح الجديد ينضم/ينشئ بعد الإغلاق', async () => {
+    assert.equal(
+      classifyExplicitSessionClosedError({ code: 'P0001', message: 'انتهت جلسة الطاولة' }),
+      'session_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({ code: 'P0001', message: 'session membership revoked' }),
+      'session_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({ code: 'P0001', message: 'تم إغلاق الفاتورة' }),
+      'invoice_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({
+        code: 'P0001',
+        message: 'Operation denied',
+        details: JSON.stringify({ invoice_status: 'closed' }),
+      }),
+      'invoice_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({
+        code: 'P0001',
+        message: 'Operation denied',
+        details: JSON.stringify({ session_status: 'revoked' }),
+      }),
+      'session_closed'
+    );
+
+    // بعد إغلاق مؤكد عبر P0001، المسح الفعلي الجديد ينضم لجلسة مفتوحة ويعيد deviceQrTrace إلى active
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_p0001_then_scan';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-old', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const closed = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => ({
+          data: null,
+          error: { code: 'P0001', message: 'session ended' },
+        }),
+      }),
+    });
+    assert.equal(closed.errorKind, 'session_closed');
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'ended');
+
+    const reopened = await connectTableSession(qrPayload, {
+      freshScanSignal: createCameraScanSignal(qrPayload),
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'open' },
+            session: { id: 'sess-new-after-p0001', status: 'open' },
+          },
+          error: null,
+        }),
+      }),
+    });
+    assert.equal(reopened.session?.sessionId, 'sess-new-after-p0001');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'active');
+  });
+
+  it('7-8. منسق التحويل الإجباري يلغي اشتراكات Realtime ويفرغ الواجهة قبل التحويل، ويمنع التحويل المتكرر', () => {
+    const events: string[] = [];
+    const coordinator = createForcedExitCoordinator({
+      cleanupRealtime: () => events.push('cleanupRealtime'),
+      clearUiState: () => events.push('clearUiState'),
+      navigateHome: (reason, message) => {
+        events.push(`navigateHome:${reason}`);
+        assert.equal(message, SESSION_ENDED_REDIRECT_MESSAGE);
+      },
+    });
+
+    assert.equal(coordinator.hasTriggered(), false);
+    assert.equal(coordinator.trigger('session_closed'), true);
+    assert.equal(coordinator.hasTriggered(), true);
+
+    // استدعاءات إضافية متزامنة (مثل Realtime + refreshInvoice + bootstrap) لا تكرر التحويل
+    assert.equal(coordinator.trigger('invoice_closed'), false);
+    assert.equal(coordinator.trigger('session_closed'), false);
+
+    assert.deepEqual(events, [
+      'cleanupRealtime',
+      'clearUiState',
+      'navigateHome:session_closed',
+    ]);
   });
 });

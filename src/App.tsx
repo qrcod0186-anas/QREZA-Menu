@@ -46,8 +46,12 @@ import {
   sendCartAsOrderBatch,
 } from './utils/orders';
 import { LiveCustomerApp } from './components/live/LiveCustomerApp';
-import type { FreshQrScanSignal } from './services/sessionService';
+import type {
+  EndedSessionReason,
+  FreshQrScanSignal,
+} from './services/sessionService';
 import { calculateTotals } from './utils/pricing';
+import { QREZA_HOME_PATH } from './utils/sessionExit';
 import {
   buildInternalQrPath,
   resolveQrFromLocation,
@@ -62,6 +66,26 @@ export default function App() {
   const [freshScanSignal, setFreshScanSignal] = useState<FreshQrScanSignal | null>(
     null
   );
+  const [homeNotice, setHomeNotice] = useState<ToastMessage | null>(null);
+  const homeNoticeTimerRef = useRef<number | null>(null);
+
+  const showHomeNotice = useCallback((message: string, icon = 'fa-receipt') => {
+    setHomeNotice({ message, icon, id: Date.now() });
+    if (homeNoticeTimerRef.current !== null) {
+      window.clearTimeout(homeNoticeTimerRef.current);
+    }
+    homeNoticeTimerRef.current = window.setTimeout(() => {
+      setHomeNotice(null);
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (homeNoticeTimerRef.current !== null) {
+        window.clearTimeout(homeNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -84,6 +108,11 @@ export default function App() {
 
   const handleNavigateToQr = useCallback(
     (token: string, scanSignal: FreshQrScanSignal) => {
+      if (homeNoticeTimerRef.current !== null) {
+        window.clearTimeout(homeNoticeTimerRef.current);
+        homeNoticeTimerRef.current = null;
+      }
+      setHomeNotice(null);
       const nextPath = buildInternalQrPath(token);
       if (typeof window !== 'undefined') {
         window.history.pushState({}, '', nextPath);
@@ -92,6 +121,29 @@ export default function App() {
       setLocationState({ pathname: nextPath, search: '' });
     },
     []
+  );
+
+  // تحويل إجباري إلى الصفحة الرئيسية عند تأكيد إغلاق الجلسة أو الفاتورة من الخادم
+  // يستخدم replaceState لتجنب حلقة العودة بالزر الخلفي، دون window.location.reload().
+  const handleForceExitToHome = useCallback(
+    (_reason: EndedSessionReason, message: string) => {
+      const currentPathname =
+        typeof window !== 'undefined' ? window.location.pathname : locationState.pathname;
+      const currentSearch =
+        typeof window !== 'undefined' ? window.location.search : locationState.search;
+
+      if (currentPathname === QREZA_HOME_PATH && !currentSearch && !freshScanSignal) {
+        return;
+      }
+
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', QREZA_HOME_PATH);
+      }
+      setFreshScanSignal(null);
+      setLocationState({ pathname: QREZA_HOME_PATH, search: '' });
+      showHomeNotice(message, 'fa-receipt');
+    },
+    [freshScanSignal, locationState.pathname, locationState.search, showHomeNotice]
   );
 
   if (resolution.mode === 'preview') {
@@ -104,14 +156,18 @@ export default function App() {
       : null;
 
   return (
-    <LiveCustomerApp
-      key={`${resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}::${activeScanSignal?.nonce ?? 0}`}
-      qrPayload={resolution.qrPayload}
-      urlReason={resolution.reason}
-      rawParam={resolution.rawParam}
-      freshScanSignal={activeScanSignal}
-      onNavigateToQr={handleNavigateToQr}
-    />
+    <>
+      <LiveCustomerApp
+        key={`${resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}::${activeScanSignal?.nonce ?? 0}`}
+        qrPayload={resolution.qrPayload}
+        urlReason={resolution.reason}
+        rawParam={resolution.rawParam}
+        freshScanSignal={activeScanSignal}
+        onNavigateToQr={handleNavigateToQr}
+        onForceExitToHome={handleForceExitToHome}
+      />
+      <Toast toast={homeNotice} />
+    </>
   );
 }
 
