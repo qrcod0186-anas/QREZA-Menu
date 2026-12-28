@@ -1,0 +1,769 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isSupabaseConfigured } from '../../lib/supabase';
+import { fetchLiveMenu } from '../../services/menuService';
+import {
+  callWaiter,
+  fetchCustomerNotifications,
+  fetchSharedInvoice,
+  markCustomerNotificationRead,
+  requestTableBill,
+  submitOrderBatch,
+} from '../../services/orderRpcService';
+import { subscribeToLiveChannels } from '../../services/realtimeService';
+import {
+  clearLocalLiveCart,
+  clearSessionHint,
+  connectTableSession,
+  loadLocalLiveCart,
+  saveLocalLiveCart,
+} from '../../services/sessionService';
+import type {
+  CartItem,
+  FeatureFlags,
+  MenuCategory,
+  MenuItem,
+  ModifierGroup,
+  RestaurantSettings,
+  RestaurantTable,
+  ToastMessage,
+  TotalsBreakdown,
+} from '../../types/menu';
+import type {
+  CustomerNotification,
+  LiveTableSession,
+  SharedInvoiceData,
+} from '../../types/supabase';
+import {
+  changeCartItemQty,
+  getCartItemsCount,
+  removeCartItemById,
+  upsertCartItem,
+} from '../../utils/cart';
+import { sanitizeImageUrl } from '../../utils/url';
+import { generateUUID } from '../../utils/uuid';
+import { BannerHeader } from '../BannerHeader';
+import { CartBar } from '../CartBar';
+import { CategoryItemsView } from '../CategoryItemsView';
+import { HomeCategoriesView } from '../HomeCategoriesView';
+import { InvalidTableScreen } from '../InvalidTableScreen';
+import { SearchBar } from '../SearchBar';
+import { Toast } from '../Toast';
+import { CartModal } from '../modals/CartModal';
+import { ItemDetailModal } from '../modals/ItemDetailModal';
+import { WaiterModal } from '../modals/WaiterModal';
+import { LiveBillModal } from './LiveBillModal';
+import { LiveOrderStatusModal } from './LiveOrderStatusModal';
+import { LiveTableActionBar } from './LiveTableActionBar';
+
+interface LiveCustomerAppProps {
+  qrPayload: string | null;
+  urlReason: 'missing' | 'invalid' | null;
+  rawParam: string | null;
+}
+
+const LIVE_FEATURES: FeatureFlags = {
+  serviceFeeEnabled: false,
+  taxEnabled: false,
+  discountEnabled: false,
+  couponsEnabled: false,
+  addonsEnabled: true,
+  sizesEnabled: true,
+  notesEnabled: true,
+  callWaiterEnabled: true,
+  requestBillEnabled: true,
+  showOrderStatusToCustomer: true,
+  showPrepTime: true,
+  showFeeBreakdownToCustomer: false,
+  minOrderEnabled: false,
+  itemAvailabilityTimeEnabled: false,
+};
+
+function buildLiveSettings(session: LiveTableSession | null): RestaurantSettings {
+  return {
+    restaurantName: session?.restaurantName || 'QREZA Menu',
+    restaurantDesc: session?.restaurantDesc || 'اطلب مباشرة من طاولتك بسهولة',
+    bannerUrl: sanitizeImageUrl(session?.bannerUrl),
+    isOpen: session?.isOpen ?? true,
+    workingHours: session?.workingHours || '',
+    features: LIVE_FEATURES,
+    afterBillPolicy: 'warn_allow',
+    pricing: {
+      serviceFeeType: 'percent',
+      serviceFeeValue: 0,
+      taxPercent: 0,
+      taxInclusive: true,
+      discountType: 'fixed',
+      discountValue: 0,
+      discountScope: 'items',
+      minOrderAmount: 0,
+    },
+    coupons: [],
+  };
+}
+
+function buildCartEstimate(cart: CartItem[]): TotalsBreakdown {
+  const rawSum = cart.reduce((sum, item) => sum + item.unitPrice * item.qty, 0);
+  const rounded = Math.round((rawSum + Number.EPSILON) * 100) / 100;
+  return {
+    subtotal: rounded,
+    discountAmount: 0,
+    couponDiscount: 0,
+    serviceFee: 0,
+    taxAmount: 0,
+    taxInclusive: true,
+    grandTotal: rounded,
+    showBreakdown: false,
+  };
+}
+
+export function LiveCustomerApp({
+  qrPayload,
+  urlReason,
+  rawParam,
+}: LiveCustomerAppProps) {
+  const configured = isSupabaseConfigured();
+
+  const [bootState, setBootState] = useState<
+    'loading' | 'ready' | 'closed' | 'error'
+  >(() => {
+    if (!qrPayload || urlReason) return 'error';
+    if (!configured) return 'error';
+    return 'loading';
+  });
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [session, setSession] = useState<LiveTableSession | null>(null);
+
+  const [categories, setCategories] = useState<MenuCategory[]>([]);
+  const [items, setItems] = useState<MenuItem[]>([]);
+  const [modifierGroups, setModifierGroups] = useState<ModifierGroup[]>([]);
+  const [menuLoading, setMenuLoading] = useState(false);
+
+  const [invoice, setInvoice] = useState<SharedInvoiceData | null>(null);
+  const [notifications, setNotifications] = useState<CustomerNotification[]>([]);
+
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const pendingIdempotencyKeyRef = useRef<string | null>(null);
+
+  const [activeCategoryId, setActiveCategoryId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [detailItem, setDetailItem] = useState<MenuItem | null>(null);
+  const [editingCartItem, setEditingCartItem] = useState<CartItem | null>(null);
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [isOrderStatusOpen, setIsOrderStatusOpen] = useState(false);
+  const [isBillOpen, setIsBillOpen] = useState(false);
+  const [isWaiterOpen, setIsWaiterOpen] = useState(false);
+
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const [isRequestingBill, setIsRequestingBill] = useState(false);
+  const [waiterCooldownUntil, setWaiterCooldownUntil] = useState(0);
+  const submittingLockRef = useRef(false);
+
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const seenRejectedIdsRef = useRef<Set<string>>(new Set());
+
+  const showToast = useCallback((message: string, icon = 'fa-circle-check') => {
+    setToast({ message, icon, id: Date.now() });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 3800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSessionClosed = useCallback(
+    (activeQrPayload?: string, activeSessionId?: string) => {
+      if (activeQrPayload) clearSessionHint(activeQrPayload);
+      if (activeSessionId) clearLocalLiveCart(activeSessionId);
+      setSession(null);
+      setInvoice(null);
+      setCart([]);
+      pendingIdempotencyKeyRef.current = null;
+      setIsCartOpen(false);
+      setIsOrderStatusOpen(false);
+      setIsBillOpen(false);
+      setIsWaiterOpen(false);
+      setBootError('الطاولة مغلقة حاليًا');
+      setBootState('closed');
+    },
+    []
+  );
+
+  const refreshMenu = useCallback(
+    async (restaurantId: string) => {
+      try {
+        setMenuLoading(true);
+        const menu = await fetchLiveMenu(restaurantId);
+        // لا نمسح السلة أبداً عند تحديث المنيو
+        setCategories(menu.categories);
+        setItems(menu.items);
+        setModifierGroups(menu.modifierGroups);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'تعذر تحديث المنيو حالياً.',
+          'fa-triangle-exclamation'
+        );
+      } finally {
+        setMenuLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const refreshInvoice = useCallback(
+    async (activeSession: LiveTableSession) => {
+      try {
+        const nextInvoice = await fetchSharedInvoice(activeSession.sessionId);
+        if (nextInvoice.status.toLowerCase() === 'closed') {
+          handleSessionClosed(activeSession.qrPayload, activeSession.sessionId);
+          return;
+        }
+        setInvoice(nextInvoice);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'تعذر تحديث الفاتورة المشتركة.',
+          'fa-triangle-exclamation'
+        );
+      }
+    },
+    [handleSessionClosed, showToast]
+  );
+
+  const refreshNotifications = useCallback(
+    async (sessionId: string) => {
+      try {
+        const list = await fetchCustomerNotifications(sessionId);
+        setNotifications(list);
+        for (const notif of list) {
+          if (
+            !notif.isRead &&
+            notif.isRejectedItem &&
+            !seenRejectedIdsRef.current.has(notif.id)
+          ) {
+            seenRejectedIdsRef.current.add(notif.id);
+            showToast(notif.message, 'fa-circle-exclamation');
+          }
+        }
+      } catch {
+        // الإشعارات لا تُعطل عرض المنيو أو الفاتورة
+      }
+    },
+    [showToast]
+  );
+
+  const bootstrap = useCallback(async () => {
+    if (!qrPayload || urlReason || !configured) return;
+    setBootState('loading');
+    setBootError(null);
+
+    const result = await connectTableSession(qrPayload);
+    if (result.isClosed) {
+      setSession(null);
+      setBootError('الطاولة مغلقة حاليًا');
+      setBootState('closed');
+      return;
+    }
+    if (!result.session) {
+      setSession(null);
+      setBootError(result.error || 'تعذر الاتصال بالطاولة.');
+      setBootState('error');
+      return;
+    }
+
+    const active = result.session;
+    const savedCart = loadLocalLiveCart(active.sessionId);
+    setCart(savedCart.items);
+    pendingIdempotencyKeyRef.current = savedCart.pendingIdempotencyKey;
+
+    setSession(active);
+    setBootState('ready');
+
+    await Promise.all([
+      refreshMenu(active.restaurantId),
+      refreshInvoice(active),
+      refreshNotifications(active.sessionId),
+    ]);
+  }, [
+    configured,
+    qrPayload,
+    urlReason,
+    refreshMenu,
+    refreshInvoice,
+    refreshNotifications,
+  ]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // الاشتراك في قنوات Realtime الخاصة المطلوبة
+  useEffect(() => {
+    if (!session) return;
+    let isMounted = true;
+    let cleanup: (() => void) | null = null;
+
+    void subscribeToLiveChannels({
+      sessionId: session.sessionId,
+      restaurantId: session.restaurantId,
+      authUid: session.authUid,
+      onSessionUpdate: ({ isClosed }) => {
+        if (!isMounted) return;
+        if (isClosed) {
+          handleSessionClosed(session.qrPayload, session.sessionId);
+          return;
+        }
+        void refreshInvoice(session);
+      },
+      onMenuUpdate: () => {
+        if (!isMounted) return;
+        void refreshMenu(session.restaurantId);
+      },
+      onCustomerUpdate: () => {
+        if (!isMounted) return;
+        void refreshNotifications(session.sessionId);
+        void refreshInvoice(session);
+      },
+    }).then((unsub) => {
+      if (!isMounted) {
+        unsub();
+      } else {
+        cleanup = unsub;
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      if (cleanup) cleanup();
+    };
+  }, [
+    session,
+    handleSessionClosed,
+    refreshInvoice,
+    refreshMenu,
+    refreshNotifications,
+  ]);
+
+  // إعادة تحميل البيانات عند عودة الشبكة أو فتح التبويب مجدداً
+  useEffect(() => {
+    if (!session) return;
+    const reloadAll = () => {
+      void refreshInvoice(session);
+      void refreshMenu(session.restaurantId);
+      void refreshNotifications(session.sessionId);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        reloadAll();
+      }
+    };
+    window.addEventListener('online', reloadAll);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', reloadAll);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [session, refreshInvoice, refreshMenu, refreshNotifications]);
+
+  const liveSettings = useMemo(() => buildLiveSettings(session), [session]);
+  const liveTable: RestaurantTable | null = useMemo(
+    () =>
+      session
+        ? {
+            id: session.tableId,
+            number: session.tableNumber || session.tableName,
+            name: session.tableName,
+            seats: 4,
+            status: 'occupied',
+          }
+        : null,
+    [session]
+  );
+
+  const persistCart = useCallback(
+    (nextItems: CartItem[], nextIdempotencyKey: string | null) => {
+      setCart(nextItems);
+      pendingIdempotencyKeyRef.current = nextIdempotencyKey;
+      if (session) {
+        saveLocalLiveCart(session.sessionId, {
+          items: nextItems,
+          pendingIdempotencyKey: nextIdempotencyKey,
+        });
+      }
+    },
+    [session]
+  );
+
+  if (!qrPayload || urlReason) {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason={urlReason ?? 'missing'}
+        rawParam={rawParam}
+      />
+    );
+  }
+
+  if (!configured) {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="config_missing"
+        rawParam={rawParam}
+        errorMessage="يرجى ضبط متغيرات VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY للاتصال بقاعدة بيانات Supabase DEV."
+      />
+    );
+  }
+
+  if (bootState === 'loading') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="loading"
+        rawParam={rawParam}
+      />
+    );
+  }
+
+  if (bootState === 'closed') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="closed"
+        rawParam={rawParam}
+        errorMessage={bootError || 'الطاولة مغلقة حاليًا'}
+        onRetry={() => void bootstrap()}
+      />
+    );
+  }
+
+  if (bootState === 'error' || !session || !liveTable) {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="network_error"
+        rawParam={rawParam}
+        errorMessage={bootError}
+        onRetry={() => void bootstrap()}
+      />
+    );
+  }
+
+  const cartCount = getCartItemsCount(cart);
+  const cartEstimate = buildCartEstimate(cart);
+  const showCategoryView =
+    searchQuery.trim() !== '' || activeCategoryId !== null;
+
+  const handleOpenItem = (item: MenuItem) => {
+    setEditingCartItem(null);
+    setDetailItem(item);
+  };
+
+  const handleEditCartItem = (entry: CartItem) => {
+    const found = items.find((i) => i.id === entry.itemId);
+    if (!found) {
+      showToast('هذا الصنف لم يعد متاحاً للتعديل في المنيو الحالي', 'fa-circle-info');
+      return;
+    }
+    setEditingCartItem(entry);
+    setDetailItem(found);
+  };
+
+  const handleSaveItemToCart = (entry: CartItem, isEditing: boolean) => {
+    const nextCart = upsertCartItem(
+      cart,
+      entry,
+      isEditing ? entry.cartItemId : null
+    );
+    // تعديل محتوى السلة ينشئ محاولة إرسال جديدة بمفتاح جديد
+    persistCart(nextCart, null);
+    setDetailItem(null);
+    setEditingCartItem(null);
+    showToast(
+      isEditing
+        ? 'تم تحديث الصنف في السلة'
+        : `تمت إضافة "${entry.name}" إلى السلة`
+    );
+  };
+
+  const handleChangeCartQty = (cartItemId: string, delta: number) => {
+    const nextCart = changeCartItemQty(cart, cartItemId, delta);
+    persistCart(nextCart, null);
+    if (nextCart.length === 0) {
+      setIsCartOpen(false);
+    }
+  };
+
+  const handleRemoveCartItem = (cartItemId: string) => {
+    const nextCart = removeCartItemById(cart, cartItemId);
+    persistCart(nextCart, null);
+    if (nextCart.length === 0) {
+      setIsCartOpen(false);
+    }
+  };
+
+  const handleOpenCart = () => {
+    if (cart.length === 0) {
+      showToast('السلة فارغة، أضف أصنافاً أولاً', 'fa-circle-info');
+      return;
+    }
+    setIsCartOpen(true);
+  };
+
+  const handleConfirmSendOrder = async () => {
+    if (submittingLockRef.current || isSubmittingOrder) return;
+    if (cart.length === 0) {
+      showToast('لا يمكن إرسال طلب فارغ', 'fa-circle-exclamation');
+      return;
+    }
+
+    // مفتاح idempotency مستقر لنفس المحاولة حتى نجاح الإرسال أو تغيير السلة
+    const idempotencyKey = pendingIdempotencyKeyRef.current ?? generateUUID();
+    persistCart(cart, idempotencyKey);
+
+    submittingLockRef.current = true;
+    setIsSubmittingOrder(true);
+
+    try {
+      const result = await submitOrderBatch(
+        session.sessionId,
+        idempotencyKey,
+        cart
+      );
+
+      if (!result.success) {
+        // نحتفظ بالسلة ومفتاح idempotency لإعادة المحاولة بأمان
+        showToast(
+          result.error || 'تعذر إرسال الطلب. تم الاحتفاظ بالسلة للمحاولة مجدداً.',
+          'fa-triangle-exclamation'
+        );
+        return;
+      }
+
+      // تفريغ السلة فقط بعد تأكيد نجاح الخادم
+      clearLocalLiveCart(session.sessionId);
+      setCart([]);
+      pendingIdempotencyKeyRef.current = null;
+      setIsCartOpen(false);
+
+      showToast(
+        result.duplicate
+          ? 'تم التأكد من استلام الطلب مسبقاً دون تكرار'
+          : 'تم إرسال الطلب بنجاح',
+        result.duplicate ? 'fa-shield-halved' : 'fa-circle-check'
+      );
+
+      await Promise.all([
+        refreshInvoice(session),
+        refreshNotifications(session.sessionId),
+      ]);
+    } finally {
+      submittingLockRef.current = false;
+      setIsSubmittingOrder(false);
+    }
+  };
+
+  const handleConfirmBillRequest = async () => {
+    if (isRequestingBill) return;
+    setIsRequestingBill(true);
+    try {
+      const res = await requestTableBill(session.sessionId);
+      if (!res.success) {
+        showToast(
+          res.error || 'تعذر إرسال طلب الفاتورة حالياً.',
+          'fa-triangle-exclamation'
+        );
+        return;
+      }
+      setIsBillOpen(false);
+      showToast('تم إرسال طلب الفاتورة بنجاح', 'fa-receipt');
+      await refreshInvoice(session);
+    } finally {
+      setIsRequestingBill(false);
+    }
+  };
+
+  const handleOpenWaiter = () => {
+    const remainingSec = Math.ceil((waiterCooldownUntil - Date.now()) / 1000);
+    if (remainingSec > 0) {
+      showToast(
+        `تم إرسال استدعاء قبل قليل، يرجى الانتظار ${remainingSec} ثانية`,
+        'fa-clock'
+      );
+      return;
+    }
+    setIsWaiterOpen(true);
+  };
+
+  const handleConfirmWaiterCall = async (reason: string, note: string) => {
+    const res = await callWaiter(session.sessionId, reason, note);
+    if (!res.success) {
+      if (res.cooldownSeconds && res.cooldownSeconds > 0) {
+        setWaiterCooldownUntil(Date.now() + res.cooldownSeconds * 1000);
+      }
+      showToast(
+        res.error || 'تعذر استدعاء النادل حالياً.',
+        'fa-triangle-exclamation'
+      );
+      return;
+    }
+    if (res.cooldownSeconds && res.cooldownSeconds > 0) {
+      setWaiterCooldownUntil(Date.now() + res.cooldownSeconds * 1000);
+    }
+    setIsWaiterOpen(false);
+    showToast(`تم استدعاء النادل (${reason})`, 'fa-bell-concierge');
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    const res = await markCustomerNotificationRead(notificationId);
+    if (!res.success) {
+      showToast(
+        res.error || 'تعذر تحديث حالة الإشعار.',
+        'fa-triangle-exclamation'
+      );
+      return;
+    }
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+    );
+  };
+
+  return (
+    <>
+      <div className="w-full flex justify-center items-start py-0 sm:py-6 px-0 sm:px-4 flex-grow">
+        <div className="w-full max-w-[480px] min-h-[820px] bg-obsidian sm:rounded-[34px] border-0 sm:border sm:border-gold/30 shadow-[0_25px_80px_rgba(0,0,0,0.95)] overflow-hidden flex flex-col relative pb-28">
+          <BannerHeader settings={liveSettings} />
+
+          <LiveTableActionBar
+            session={session}
+            invoice={invoice}
+            notifications={notifications}
+            onOpenOrderStatus={() => setIsOrderStatusOpen(true)}
+            onOpenWaiter={handleOpenWaiter}
+            onOpenBill={() => setIsBillOpen(true)}
+            onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
+          />
+
+          <SearchBar
+            value={searchQuery}
+            onChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+          />
+
+          <main className="flex-grow flex flex-col px-4 pb-6 pt-3">
+            {menuLoading && categories.length === 0 ? (
+              <div className="flex-grow flex flex-col items-center justify-center py-16 text-gold-light text-xs gap-3">
+                <i className="fa-solid fa-circle-notch fa-spin text-2xl text-gold" />
+                <span>جاري تحميل المنيو...</span>
+              </div>
+            ) : categories.length === 0 ? (
+              <div className="flex-grow flex flex-col items-center justify-center py-16 text-neutral-400 text-xs gap-2 text-center">
+                <i className="fa-solid fa-utensils text-2xl text-gold/60" />
+                <span>لا توجد أصناف متاحة في المنيو حالياً.</span>
+              </div>
+            ) : showCategoryView ? (
+              <CategoryItemsView
+                categories={categories}
+                items={items}
+                activeCategoryId={activeCategoryId}
+                searchQuery={searchQuery}
+                features={LIVE_FEATURES}
+                onGoHome={() => {
+                  setActiveCategoryId(null);
+                  setSearchQuery('');
+                }}
+                onSelectCategory={(categoryId) => {
+                  setActiveCategoryId(categoryId);
+                  setSearchQuery('');
+                }}
+                onOpenItem={handleOpenItem}
+              />
+            ) : (
+              <HomeCategoriesView
+                categories={categories}
+                items={items}
+                onSelectCategory={(categoryId) => {
+                  setActiveCategoryId(categoryId);
+                  setSearchQuery('');
+                }}
+              />
+            )}
+          </main>
+
+          <CartBar
+            count={cartCount}
+            grandTotal={cartEstimate.grandTotal}
+            onOpenCart={handleOpenCart}
+          />
+        </div>
+      </div>
+
+      <ItemDetailModal
+        item={detailItem}
+        editingCartItem={editingCartItem}
+        modifierGroups={modifierGroups}
+        features={LIVE_FEATURES}
+        onClose={() => {
+          setDetailItem(null);
+          setEditingCartItem(null);
+        }}
+        onSave={handleSaveItemToCart}
+        onToast={showToast}
+      />
+
+      <CartModal
+        isOpen={isCartOpen}
+        table={liveTable}
+        cart={cart}
+        settings={liveSettings}
+        totals={cartEstimate}
+        activeCouponCode={null}
+        isSubmittingOrder={isSubmittingOrder}
+        isLiveMode
+        onClose={() => setIsCartOpen(false)}
+        onChangeQty={handleChangeCartQty}
+        onRemoveItem={handleRemoveCartItem}
+        onEditItem={handleEditCartItem}
+        onApplyCoupon={() => false}
+        onRemoveCoupon={() => undefined}
+        onConfirmSendOrder={() => void handleConfirmSendOrder()}
+      />
+
+      <LiveOrderStatusModal
+        isOpen={isOrderStatusOpen}
+        session={session}
+        invoice={invoice}
+        notifications={notifications}
+        onClose={() => setIsOrderStatusOpen(false)}
+        onOpenBill={() => setIsBillOpen(true)}
+        onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
+      />
+
+      <LiveBillModal
+        isOpen={isBillOpen}
+        session={session}
+        invoice={invoice}
+        isSubmitting={isRequestingBill}
+        onClose={() => setIsBillOpen(false)}
+        onConfirmBillRequest={() => void handleConfirmBillRequest()}
+      />
+
+      <WaiterModal
+        isOpen={isWaiterOpen}
+        onClose={() => setIsWaiterOpen(false)}
+        onConfirm={(reason, note) => void handleConfirmWaiterCall(reason, note)}
+      />
+
+      <Toast toast={toast} />
+    </>
+  );
+}

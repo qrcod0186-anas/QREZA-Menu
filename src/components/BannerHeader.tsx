@@ -1,17 +1,20 @@
 import { BANNER_FALLBACK_URL } from '../data/restaurantConfig';
 import type { RestaurantSettings } from '../types/menu';
+import { sanitizeImageUrl } from '../utils/url';
 
 interface BannerHeaderProps {
   settings: RestaurantSettings;
 }
 
 export function BannerHeader({ settings }: BannerHeaderProps) {
+  const bannerSrc = sanitizeImageUrl(settings.bannerUrl, BANNER_FALLBACK_URL);
+
   return (
     <>
       {/* بانر علوي مع الشعار وحالة المطعم */}
       <div className="relative h-52 w-full overflow-hidden shrink-0">
         <img
-          src={settings.bannerUrl || BANNER_FALLBACK_URL}
+          src={bannerSrc}
           onError={(e) => {
             e.currentTarget.src = BANNER_FALLBACK_URL;
           }}
@@ -33,10 +36,12 @@ export function BannerHeader({ settings }: BannerHeaderProps) {
               مغلق حالياً
             </span>
           )}
-          <span className="px-2.5 py-1 rounded-full bg-black/50 border border-gold/25 text-neutral-200 backdrop-blur-sm">
-            <i className="fa-regular fa-clock text-gold ml-1" />
-            {settings.workingHours}
-          </span>
+          {settings.workingHours && (
+            <span className="px-2.5 py-1 rounded-full bg-black/50 border border-gold/25 text-neutral-200 backdrop-blur-sm">
+              <i className="fa-regular fa-clock text-gold ml-1" />
+              {settings.workingHours}
+            </span>
+          )}
         </div>
 
         {/* شعار QREZA واسم المطعم */}

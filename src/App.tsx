@@ -45,11 +45,31 @@ import {
   markOrderAsBillRequested,
   sendCartAsOrderBatch,
 } from './utils/orders';
+import { LiveCustomerApp } from './components/live/LiveCustomerApp';
 import { calculateTotals } from './utils/pricing';
-import { resolveTableFromUrl } from './utils/tableResolver';
+import { resolveQrFromLocation } from './utils/tableResolver';
 
 export default function App() {
-  const tableResolution = useMemo(() => resolveTableFromUrl(), []);
+  const resolution = useMemo(() => resolveQrFromLocation(), []);
+
+  if (resolution.mode === 'preview') {
+    return <PreviewCustomerApp tableResolution={resolution} />;
+  }
+
+  return (
+    <LiveCustomerApp
+      qrPayload={resolution.qrPayload}
+      urlReason={resolution.reason}
+      rawParam={resolution.rawParam}
+    />
+  );
+}
+
+function PreviewCustomerApp({
+  tableResolution,
+}: {
+  tableResolution: ReturnType<typeof resolveQrFromLocation>;
+}) {
   const table = tableResolution.table;
 
   const initialLoad = useMemo(
@@ -148,6 +168,7 @@ export default function App() {
         settings={RESTAURANT_SETTINGS}
         reason={tableResolution.reason ?? 'missing'}
         rawParam={tableResolution.rawParam}
+        isPreviewMode
       />
     );
   }

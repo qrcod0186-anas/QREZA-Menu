@@ -23,6 +23,7 @@ interface CartModalProps {
   onApplyCoupon: (code: string) => boolean;
   onRemoveCoupon: () => void;
   onConfirmSendOrder: () => void;
+  isLiveMode?: boolean;
 }
 
 export function CartModal({
@@ -40,6 +41,7 @@ export function CartModal({
   onApplyCoupon,
   onRemoveCoupon,
   onConfirmSendOrder,
+  isLiveMode = false,
 }: CartModalProps) {
   const [couponInput, setCouponInput] = useState(activeCouponCode ?? '');
 
@@ -181,8 +183,8 @@ export function CartModal({
           )}
         </div>
 
-        {/* إدخال كوبون الخصم في السلة */}
-        {settings.features.couponsEnabled && (
+        {/* إدخال كوبون الخصم في السلة (وضع المعاينة فقط ما لم يتوفر من الخادم) */}
+        {!isLiveMode && settings.features.couponsEnabled && (
           <div className="px-4 py-2.5 border-t border-gold/15 bg-obsidian/80">
             <div className="flex gap-2">
               <input
@@ -220,20 +222,26 @@ export function CartModal({
 
         {/* ملخص الحساب */}
         <div className="p-4 border-t border-gold/25 bg-charcoal/95 space-y-2 text-xs">
-          <div className="space-y-1.5 pb-2 border-b border-white/10">
-            <PriceBreakdown
-              totals={totals}
-              settings={settings}
-              couponCode={activeCouponCode}
-            />
-          </div>
+          {!isLiveMode ? (
+            <div className="space-y-1.5 pb-2 border-b border-white/10">
+              <PriceBreakdown
+                totals={totals}
+                settings={settings}
+                couponCode={activeCouponCode}
+              />
+            </div>
+          ) : (
+            <p className="text-[11px] text-neutral-400 pb-1.5 border-b border-white/10">
+              تُحتسب الأسعار والإجماليات النهائية من الخادم عند تأكيد إرسال الطلب.
+            </p>
+          )}
           <div className="flex items-center justify-between text-base pt-1">
             <span className="text-white font-bold">الإجمالي التقديري</span>
             <span className="font-extrabold text-gold-gradient">
               <span>{totals.grandTotal}</span> ج.م
             </span>
           </div>
-          {showMinOrderWarning && (
+          {!isLiveMode && showMinOrderWarning && (
             <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-2.5 py-1.5">
               الحد الأدنى للطلب هو {settings.pricing.minOrderAmount} ج.م (أضف
               أصنافاً بقيمة {settings.pricing.minOrderAmount - totals.subtotal}{' '}

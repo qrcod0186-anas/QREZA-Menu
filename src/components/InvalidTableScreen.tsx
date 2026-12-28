@@ -1,23 +1,85 @@
 import { BANNER_FALLBACK_URL } from '../data/restaurantConfig';
 import type { RestaurantSettings } from '../types/menu';
+import { sanitizeImageUrl } from '../utils/url';
+
+export type InvalidTableReason =
+  | 'missing'
+  | 'invalid'
+  | 'closed'
+  | 'loading'
+  | 'config_missing'
+  | 'network_error';
 
 interface InvalidTableScreenProps {
   settings: RestaurantSettings;
-  reason: 'missing' | 'invalid';
+  reason: InvalidTableReason;
   rawParam: string | null;
+  errorMessage?: string | null;
+  isPreviewMode?: boolean;
+  onRetry?: () => void;
 }
 
 export function InvalidTableScreen({
   settings,
   reason,
   rawParam,
+  errorMessage,
+  isPreviewMode = false,
+  onRetry,
 }: InvalidTableScreenProps) {
+  const bannerSrc = sanitizeImageUrl(settings.bannerUrl, BANNER_FALLBACK_URL);
+
+  let iconClass = 'fa-solid fa-qrcode';
+  let title = 'رابط الطاولة غير صحيح';
+  let description = `لم نتمكن من العثور على طاولة مطابقة للمعرف (${rawParam ?? ''}). يرجى إعادة مسح رمز QR الصحيح الموجود على الطاولة.`;
+  let boxTitle = 'تنبيه أمان الجلسة';
+  let boxText =
+    'لا يتم إسناد الزائر تلقائياً إلى أي طاولة عشوائية للحفاظ على دقة الطلبات والفواتير.';
+  let hintPath = isPreviewMode ? '?preview=1&table=<number>' : '/q/{token}';
+
+  if (reason === 'missing') {
+    title = 'لم يتم تحديد الطاولة';
+    description =
+      'يرجى مسح رمز QR الموجود على طاولتك لفتح المنيو الخاص بطاولتك وبدء الطلب بأمان.';
+  } else if (reason === 'closed') {
+    iconClass = 'fa-solid fa-door-closed';
+    title = 'الطاولة مغلقة حاليًا';
+    description =
+      errorMessage ||
+      'تم إغلاق جلسة هذه الطاولة إداريًا من قِبل المطعم. يرجى التواصل مع طاقم الخدمة أو إعادة مسح رمز QR عند إعادة فتح الطاولة.';
+    boxTitle = 'حالة الجلسة';
+    boxText =
+      'لضمان دقة الفواتير، لا يمكن إرسال طلبات أو الانضمام إلى طاولة مغلقة.';
+  } else if (reason === 'loading') {
+    iconClass = 'fa-solid fa-circle-notch fa-spin';
+    title = 'جاري فتح الطاولة...';
+    description = 'يتم الآن التحقق من رمز QR وتأمين جلستك مع الخادم.';
+    boxTitle = 'اتصال آمن';
+    boxText = 'يرجى الانتظار لحظات، لن تحتاج إلى تسجيل دخول.';
+  } else if (reason === 'config_missing') {
+    iconClass = 'fa-solid fa-plug-circle-exclamation';
+    title = 'تعذر الاتصال بالخدمة';
+    description =
+      errorMessage ||
+      'إعدادات الاتصال بقاعدة بيانات المطعم غير مكتملة في هذه البيئة حالياً.';
+    boxTitle = 'تنبيه التشغيل';
+    boxText = 'لا يتم إنشاء جلسة محلية بديلة في وضع التشغيل الحقيقي.';
+  } else if (reason === 'network_error') {
+    iconClass = 'fa-solid fa-wifi';
+    title = 'تعذر الاتصال بالخادم';
+    description =
+      errorMessage ||
+      'حدث خطأ أثناء الاتصال بخادم الطاولات. يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.';
+    boxTitle = 'تنبيه الجلسة';
+    boxText = 'لا يتم إنشاء جلسة محلية بديلة عند فشل الاتصال.';
+  }
+
   return (
     <div className="w-full flex justify-center items-start py-0 sm:py-6 px-0 sm:px-4 flex-grow">
       <div className="w-full max-w-[480px] min-h-[820px] bg-obsidian sm:rounded-[34px] border-0 sm:border sm:border-gold/30 shadow-[0_25px_80px_rgba(0,0,0,0.95)] overflow-hidden flex flex-col relative">
         <div className="relative h-52 w-full overflow-hidden shrink-0">
           <img
-            src={settings.bannerUrl || BANNER_FALLBACK_URL}
+            src={bannerSrc}
             onError={(e) => {
               e.currentTarget.src = BANNER_FALLBACK_URL;
             }}
@@ -47,14 +109,22 @@ export function InvalidTableScreen({
         </div>
 
         <main className="flex-grow flex flex-col items-center justify-center px-6 py-10 text-center fade-slide-in">
-          <div className="w-16 h-16 rounded-2xl bg-gold/10 border border-gold/40 flex items-center justify-center text-gold text-2xl mb-4 shadow-[0_0_25px_rgba(212,175,55,0.18)]">
-            <i className="fa-solid fa-qrcode" />
+          <div
+            className={`w-16 h-16 rounded-2xl border flex items-center justify-center text-2xl mb-4 shadow-[0_0_25px_rgba(212,175,55,0.18)] ${
+              reason === 'closed'
+                ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                : 'bg-gold/10 border-gold/40 text-gold'
+            }`}
+          >
+            <i className={iconClass} />
           </div>
 
-          <h1 className="text-lg font-bold text-gold-gradient mb-2">
-            {reason === 'missing'
-              ? 'لم يتم تحديد رقم الطاولة'
-              : 'رابط الطاولة غير صحيح'}
+          <h1
+            className={`text-lg font-bold mb-2 ${
+              reason === 'closed' ? 'text-red-300' : 'text-gold-gradient'
+            }`}
+          >
+            {title}
           </h1>
 
           <div className="gold-divider my-2">
@@ -62,22 +132,31 @@ export function InvalidTableScreen({
           </div>
 
           <p className="text-xs text-neutral-300 leading-relaxed max-w-xs mt-2">
-            {reason === 'missing'
-              ? 'يرجى مسح رمز QR الموجود على طاولتك لفتح المنيو الخاص بطاولتك وبدء الطلب بأمان.'
-              : `لم نتمكن من العثور على طاولة مطابقة للمعرف (${rawParam ?? ''}). يرجى إعادة مسح رمز QR الصحيح الموجود على الطاولة.`}
+            {description}
           </p>
+
+          {onRetry && (reason === 'network_error' || reason === 'closed') && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-5 px-5 py-2.5 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-xs font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center gap-2 shadow-lg"
+            >
+              <i className="fa-solid fa-rotate-right" />
+              <span>إعادة المحاولة</span>
+            </button>
+          )}
 
           <div className="mt-6 w-full max-w-xs rounded-2xl bg-charcoal border border-gold/25 p-4 text-[11px] text-neutral-400 space-y-1.5">
             <div className="flex items-center justify-center gap-2 text-gold-light font-bold">
               <i className="fa-solid fa-circle-info" />
-              <span>تنبيه أمان الجلسة</span>
+              <span>{boxTitle}</span>
             </div>
-            <p className="leading-relaxed">
-              لا يتم إسناد الزائر تلقائياً إلى أي طاولة عشوائية للحفاظ على دقة الطلبات والفواتير.
-            </p>
-            <p className="text-[10px] text-neutral-500 pt-1" dir="ltr">
-              ?table=&lt;number&gt;
-            </p>
+            <p className="leading-relaxed">{boxText}</p>
+            {(reason === 'missing' || reason === 'invalid') && (
+              <p className="text-[10px] text-neutral-500 pt-1" dir="ltr">
+                {hintPath}
+              </p>
+            )}
           </div>
         </main>
       </div>
