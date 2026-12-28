@@ -4,6 +4,7 @@ import type {
   CustomerNotification,
   CustomerOrderDisplayStatus,
   RpcActionResult,
+  RpcErrorMetadata,
   SharedInvoiceData,
   SharedInvoiceItem,
   SubmitOrderItemPayload,
@@ -17,6 +18,42 @@ export const CUSTOMER_STATUS_LABEL: Record<CustomerOrderDisplayStatus, string> =
 };
 
 export const REJECTED_ITEM_CUSTOMER_MESSAGE = 'عذرًا، الصنف غير متوفر';
+
+/**
+ * خطأ RPC يحافظ على code/message/details/hint الأصلية لتمكين التمييز الصريح
+ * بين إغلاق الجلسة/الفاتورة وأخطاء الشبكة أو المصادقة أو الصلاحيات.
+ */
+export class RpcCallError extends Error {
+  readonly rpcError: RpcErrorMetadata;
+
+  constructor(message: string, rpcError: RpcErrorMetadata) {
+    super(message);
+    this.name = 'RpcCallError';
+    this.rpcError = rpcError;
+  }
+}
+
+export function extractRpcErrorFromUnknown(err: unknown): RpcErrorMetadata | null {
+  if (err instanceof RpcCallError) {
+    return err.rpcError;
+  }
+  if (err && typeof err === 'object' && 'rpcError' in err) {
+    const candidate = (err as { rpcError?: unknown }).rpcError;
+    if (candidate && typeof candidate === 'object') {
+      return candidate as RpcErrorMetadata;
+    }
+  }
+  return null;
+}
+
+function toRpcErrorMetadata(error: RpcErrorMetadata): RpcErrorMetadata {
+  return {
+    code: error.code,
+    message: error.message,
+    details: error.details,
+    hint: error.hint,
+  };
+}
 
 function asObject(value: unknown): Record<string, unknown> | null {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
@@ -388,6 +425,7 @@ export async function submitOrderBatch(
     return {
       success: false,
       error: error.message || 'تعذر إرسال الطلب إلى الخادم. حاول مجدداً.',
+      rpcError: toRpcErrorMetadata(error),
     };
   }
 
@@ -415,7 +453,10 @@ export async function fetchSharedInvoice(
   });
 
   if (error) {
-    throw new Error(error.message || 'تعذر جلب الفاتورة المشتركة من الخادم.');
+    throw new RpcCallError(
+      error.message || 'تعذر جلب الفاتورة المشتركة من الخادم.',
+      toRpcErrorMetadata(error)
+    );
   }
 
   return mapSharedInvoiceResponse(data, sessionId);
@@ -433,6 +474,7 @@ export async function requestTableBill(
     return {
       success: false,
       error: error.message || 'تعذر إرسال طلب الفاتورة حالياً.',
+      rpcError: toRpcErrorMetadata(error),
     };
   }
 
@@ -461,6 +503,7 @@ export async function callWaiter(
       success: false,
       error: msg,
       cooldownSeconds: extractCooldownSeconds(msg),
+      rpcError: toRpcErrorMetadata(error),
     };
   }
 
@@ -483,7 +526,10 @@ export async function fetchCustomerNotifications(
   });
 
   if (error) {
-    throw new Error(error.message || 'تعذر جلب الإشعارات.');
+    throw new RpcCallError(
+      error.message || 'تعذر جلب الإشعارات.',
+      toRpcErrorMetadata(error)
+    );
   }
 
   return mapCustomerNotificationsResponse(data);
@@ -501,6 +547,7 @@ export async function markCustomerNotificationRead(
     return {
       success: false,
       error: error.message || 'تعذر تحديث حالة الإشعار.',
+      rpcError: toRpcErrorMetadata(error),
     };
   }
 

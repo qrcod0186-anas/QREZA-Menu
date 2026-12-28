@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { InvalidTableScreen } from '../src/components/InvalidTableScreen.tsx';
 import {
   classifyExplicitSessionClosedError,
   clearDeviceQrTrace,
@@ -23,7 +27,11 @@ import {
   type SessionStorageLike,
 } from '../src/services/sessionService.ts';
 import { classifyRealtimeSessionEvent } from '../src/services/realtimeService.ts';
-import { mapSharedInvoiceResponse } from '../src/services/orderRpcService.ts';
+import {
+  extractRpcErrorFromUnknown,
+  mapSharedInvoiceResponse,
+  RpcCallError,
+} from '../src/services/orderRpcService.ts';
 import {
   createForcedExitCoordinator,
   getForcedRedirectReason,
@@ -1449,3 +1457,150 @@ describe('التحويل الإجباري للرئيسية وتصنيف P0001 ا
     ]);
   });
 });
+
+describe('الخروج الكامل إلى شاشة البداية "/" ومنع بقاء زر طلب النادل أو عناصر الجلسة القديمة', () => {
+  it('RpcCallError يحفظ بيانات الخطأ الكاملة لتصنيف إغلاق الجلسة/الفاتورة من RPCs الحية', () => {
+    const err = new RpcCallError('No active table session', {
+      code: 'P0001',
+      message: 'No active table session',
+      details: JSON.stringify({ session_status: 'closed' }),
+      hint: 'rescan',
+    });
+
+    const extracted = extractRpcErrorFromUnknown(err);
+    assert.deepEqual(extracted, {
+      code: 'P0001',
+      message: 'No active table session',
+      details: JSON.stringify({ session_status: 'closed' }),
+      hint: 'rescan',
+    });
+    assert.equal(classifyExplicitSessionClosedError(extracted), 'session_closed');
+
+    // أخطاء عضوية الجلسة المسحوبة أو غير النشطة
+    assert.equal(
+      classifyExplicitSessionClosedError({
+        code: 'P0001',
+        message: 'customer membership revoked',
+      }),
+      'session_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({
+        code: 'P0001',
+        message: 'not an active session member',
+      }),
+      'session_closed'
+    );
+    assert.equal(
+      classifyExplicitSessionClosedError({
+        code: 'P0001',
+        message: 'session membership is not active',
+      }),
+      'session_closed'
+    );
+
+    // P0001 عام أو خطأ شبكة لا يتحول إلى إغلاق
+    assert.equal(
+      classifyExplicitSessionClosedError({ code: 'P0001', message: 'internal failure' }),
+      null
+    );
+    assert.equal(extractRpcErrorFromUnknown(new Error('fetch failed')), null);
+  });
+
+  it('شاشة البداية "/" تعرض زر «مسح QR بالكاميرا» وتخفي تمامًا زر «طلب النادل» والمنيو والسلة والفاتورة وإعادة المحاولة', () => {
+    const homeResolution = resolveQrFromLocation('/', '');
+    assert.equal(homeResolution.mode, 'live');
+    assert.equal(homeResolution.qrPayload, null);
+    assert.equal(homeResolution.reason, 'missing');
+
+    const html = renderToStaticMarkup(
+      createElement(InvalidTableScreen, {
+        settings: {
+          restaurantName: 'QREZA Menu',
+          restaurantDesc: 'اطلب مباشرة من طاولتك بسهولة',
+          bannerUrl: '',
+          isOpen: true,
+          workingHours: '',
+          features: {
+            serviceFeeEnabled: false,
+            taxEnabled: false,
+            discountEnabled: false,
+            couponsEnabled: false,
+            addonsEnabled: true,
+            sizesEnabled: true,
+            notesEnabled: true,
+            callWaiterEnabled: true,
+            requestBillEnabled: true,
+            showOrderStatusToCustomer: true,
+            showPrepTime: true,
+            showFeeBreakdownToCustomer: false,
+            minOrderEnabled: false,
+            itemAvailabilityTimeEnabled: false,
+          },
+          afterBillPolicy: 'warn_allow',
+          pricing: {
+            serviceFeeType: 'percent',
+            serviceFeeValue: 0,
+            taxPercent: 0,
+            taxInclusive: true,
+            discountType: 'fixed',
+            discountValue: 0,
+            discountScope: 'items',
+            minOrderAmount: 0,
+          },
+          coupons: [],
+        },
+        reason: 'missing',
+        rawParam: null,
+        onScanQrToken: () => undefined,
+      })
+    );
+
+    assert.ok(html.includes('لم يتم تحديد الطاولة'));
+    assert.ok(html.includes('مسح QR بالكاميرا'));
+    assert.ok(!html.includes('طلب النادل'));
+    assert.ok(!html.includes('طلب الفاتورة'));
+    assert.ok(!html.includes('إعادة المحاولة'));
+    assert.ok(!html.includes('لا توجد أصناف متاحة'));
+  });
+
+  it('عقد البنية المعمارية: App يفصل شاشة البداية عن LiveCustomerApp وLiveCustomerApp يمسح جميع عناصر الجلسة القديمة دون reload', () => {
+    const appSrc = readFileSync('src/App.tsx', 'utf8');
+    const liveSrc = readFileSync('src/components/live/LiveCustomerApp.tsx', 'utf8');
+
+    // App لا يركب LiveCustomerApp عند غياب qrPayload ويعرض InvalidTableScreen مباشرة
+    assert.ok(appSrc.includes('if (!resolution.qrPayload || resolution.reason)'));
+    assert.ok(appSrc.includes('<InvalidTableScreen'));
+    assert.ok(appSrc.includes('window.history.replaceState({}, \'\', QREZA_HOME_PATH)'));
+    const stripComments = (src: string) =>
+      src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+    assert.ok(!/window\.location\.reload\s*\(/.test(stripComments(appSrc)));
+    assert.ok(!/window\.location\.reload\s*\(/.test(stripComments(liveSrc)));
+
+    // LiveCustomerApp يمسح المنيو والفاتورة والسلة والإشعارات وحالة النوافذ والنادل بالكامل
+    for (const resetLine of [
+      'setSession(null);',
+      'setInvoice(null);',
+      'setCategories([]);',
+      'setItems([]);',
+      'setModifierGroups([]);',
+      'setNotifications([]);',
+      'setCart([]);',
+      'setIsCartOpen(false);',
+      'setIsOrderStatusOpen(false);',
+      'setIsBillOpen(false);',
+      'setIsWaiterOpen(false);',
+      'setWaiterCooldownUntil(0);',
+    ]) {
+      assert.ok(
+        liveSrc.includes(resetLine),
+        `Expected LiveCustomerApp clearLiveSessionUi to include: ${resetLine}`
+      );
+    }
+
+    // التحقق من فحص إغلاق الجلسة/الفاتورة الصريح في جميع مسارات RPC الحية
+    const closedCheckMatches = liveSrc.match(/handleRpcErrorIfClosed\(/g) ?? [];
+    assert.ok(closedCheckMatches.length >= 6);
+  });
+});
+

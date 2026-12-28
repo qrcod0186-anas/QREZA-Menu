@@ -3,6 +3,7 @@ import { isSupabaseConfigured } from '../../lib/supabase';
 import { fetchLiveMenu } from '../../services/menuService';
 import {
   callWaiter,
+  extractRpcErrorFromUnknown,
   fetchCustomerNotifications,
   fetchSharedInvoice,
   markCustomerNotificationRead,
@@ -11,6 +12,7 @@ import {
 } from '../../services/orderRpcService';
 import { subscribeToLiveChannels } from '../../services/realtimeService';
 import {
+  classifyExplicitSessionClosedError,
   clearLocalLiveCart,
   clearSessionHint,
   connectTableSession,
@@ -196,11 +198,17 @@ export function LiveCustomerApp({
   const isMountedRef = useRef(true);
   const realtimeCleanupRef = useRef<(() => void) | null>(null);
   const exitCoordinatorRef = useRef<ForcedExitCoordinator | null>(null);
+  const activeSessionRef = useRef<LiveTableSession | null>(null);
+  const prevMenuCountRef = useRef<number>(0);
   const onForceExitToHomeRef = useRef(onForceExitToHome);
 
   useEffect(() => {
     onForceExitToHomeRef.current = onForceExitToHome;
   }, [onForceExitToHome]);
+
+  useEffect(() => {
+    activeSessionRef.current = session;
+  }, [session]);
 
   const cleanupRealtimeSubscriptions = useCallback(() => {
     const cleanup = realtimeCleanupRef.current;
@@ -211,13 +219,26 @@ export function LiveCustomerApp({
   }, []);
 
   const clearLiveSessionUi = useCallback(() => {
+    activeSessionRef.current = null;
+    prevMenuCountRef.current = 0;
+    seenRejectedIdsRef.current.clear();
+    submittingLockRef.current = false;
+    pendingIdempotencyKeyRef.current = null;
     setSession(null);
     setInvoice(null);
+    setCategories([]);
+    setItems([]);
+    setModifierGroups([]);
+    setMenuLoading(false);
     setNotifications([]);
     setCart([]);
+    setActiveCategoryId(null);
+    setSearchQuery('');
     setDetailItem(null);
     setEditingCartItem(null);
-    pendingIdempotencyKeyRef.current = null;
+    setIsSubmittingOrder(false);
+    setIsRequestingBill(false);
+    setWaiterCooldownUntil(0);
     setIsCartOpen(false);
     setIsOrderStatusOpen(false);
     setIsBillOpen(false);
@@ -302,29 +323,22 @@ export function LiveCustomerApp({
     [cleanupRealtimeSubscriptions, clearLiveSessionUi, triggerForcedExitToHome]
   );
 
-  const refreshMenu = useCallback(
-    async (restaurantId: string) => {
-      try {
-        setMenuLoading(true);
-        const menu = await fetchLiveMenu(restaurantId);
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-        // لا نمسح السلة أبداً عند تحديث المنيو
-        setCategories(menu.categories);
-        setItems(menu.items);
-        setModifierGroups(menu.modifierGroups);
-      } catch (err) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-        showToast(
-          err instanceof Error ? err.message : 'تعذر تحديث المنيو حالياً.',
-          'fa-triangle-exclamation'
-        );
-      } finally {
-        if (isMountedRef.current && !exitCoordinatorRef.current?.hasTriggered()) {
-          setMenuLoading(false);
-        }
-      }
+  const handleRpcErrorIfClosed = useCallback(
+    (rpcError: unknown, activeSession: LiveTableSession | null): boolean => {
+      if (!activeSession || !rpcError || typeof rpcError !== 'object') return false;
+      const closedReason = classifyExplicitSessionClosedError(
+        rpcError as Parameters<typeof classifyExplicitSessionClosedError>[0]
+      );
+      if (!closedReason) return false;
+      handleSessionClosed(
+        closedReason,
+        activeSession.qrPayload,
+        activeSession.sessionId,
+        activeSession.authUid
+      );
+      return true;
     },
-    [showToast]
+    [handleSessionClosed]
   );
 
   const refreshInvoice = useCallback(
@@ -344,13 +358,52 @@ export function LiveCustomerApp({
         setInvoice(nextInvoice);
       } catch (err) {
         if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (handleRpcErrorIfClosed(extractRpcErrorFromUnknown(err), activeSession)) {
+          return;
+        }
         showToast(
           err instanceof Error ? err.message : 'تعذر تحديث الفاتورة المشتركة.',
           'fa-triangle-exclamation'
         );
       }
     },
-    [handleSessionClosed, showToast]
+    [handleRpcErrorIfClosed, handleSessionClosed, showToast]
+  );
+
+  const refreshMenu = useCallback(
+    async (restaurantId: string) => {
+      try {
+        setMenuLoading(true);
+        const menu = await fetchLiveMenu(restaurantId);
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        const previousCount = prevMenuCountRef.current;
+        prevMenuCountRef.current = menu.categories.length;
+        // لا نمسح السلة أبداً عند تحديث المنيو
+        setCategories(menu.categories);
+        setItems(menu.items);
+        setModifierGroups(menu.modifierGroups);
+        // إذا اختفى المنيو فجأة (مثل سحب العضوية بـ RLS بعد إغلاق الكاشير)،
+        // نتحقق من حالة الفاتورة/الجلسة من الخادم دون افتراض أن فراغ المنيو وحده يعني الإغلاق.
+        if (
+          previousCount > 0 &&
+          menu.categories.length === 0 &&
+          activeSessionRef.current
+        ) {
+          void refreshInvoice(activeSessionRef.current);
+        }
+      } catch (err) {
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        showToast(
+          err instanceof Error ? err.message : 'تعذر تحديث المنيو حالياً.',
+          'fa-triangle-exclamation'
+        );
+      } finally {
+        if (isMountedRef.current && !exitCoordinatorRef.current?.hasTriggered()) {
+          setMenuLoading(false);
+        }
+      }
+    },
+    [refreshInvoice, showToast]
   );
 
   const refreshNotifications = useCallback(
@@ -369,11 +422,15 @@ export function LiveCustomerApp({
             showToast(notif.message, 'fa-circle-exclamation');
           }
         }
-      } catch {
-        // الإشعارات لا تُعطل عرض المنيو أو الفاتورة
+      } catch (err) {
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        handleRpcErrorIfClosed(
+          extractRpcErrorFromUnknown(err),
+          activeSessionRef.current
+        );
       }
     },
-    [showToast]
+    [handleRpcErrorIfClosed, showToast]
   );
 
   const bootstrap = useCallback(async () => {
@@ -450,6 +507,8 @@ export function LiveCustomerApp({
     }
 
     const active = result.session;
+    activeSessionRef.current = active;
+    prevMenuCountRef.current = 0;
     const savedCart = loadLocalLiveCart(active.sessionId);
     setCart(savedCart.items);
     pendingIdempotencyKeyRef.current = savedCart.pendingIdempotencyKey;
@@ -796,6 +855,8 @@ export function LiveCustomerApp({
       );
 
       if (!result.success) {
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (handleRpcErrorIfClosed(result.rpcError, session)) return;
         // نحتفظ بالسلة ومفتاح idempotency لإعادة المحاولة بأمان
         showToast(
           result.error || 'تعذر إرسال الطلب. تم الاحتفاظ بالسلة للمحاولة مجدداً.',
@@ -828,11 +889,13 @@ export function LiveCustomerApp({
   };
 
   const handleConfirmBillRequest = async () => {
-    if (isRequestingBill) return;
+    if (isRequestingBill || exitCoordinatorRef.current?.hasTriggered()) return;
     setIsRequestingBill(true);
     try {
       const res = await requestTableBill(session.sessionId);
+      if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
       if (!res.success) {
+        if (handleRpcErrorIfClosed(res.rpcError, session)) return;
         showToast(
           res.error || 'تعذر إرسال طلب الفاتورة حالياً.',
           'fa-triangle-exclamation'
@@ -843,11 +906,14 @@ export function LiveCustomerApp({
       showToast('تم إرسال طلب الفاتورة بنجاح', 'fa-receipt');
       await refreshInvoice(session);
     } finally {
-      setIsRequestingBill(false);
+      if (isMountedRef.current && !exitCoordinatorRef.current?.hasTriggered()) {
+        setIsRequestingBill(false);
+      }
     }
   };
 
   const handleOpenWaiter = () => {
+    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
     const remainingSec = Math.ceil((waiterCooldownUntil - Date.now()) / 1000);
     if (remainingSec > 0) {
       showToast(
@@ -860,8 +926,11 @@ export function LiveCustomerApp({
   };
 
   const handleConfirmWaiterCall = async (reason: string, note: string) => {
+    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
     const res = await callWaiter(session.sessionId, reason, note);
+    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
     if (!res.success) {
+      if (handleRpcErrorIfClosed(res.rpcError, session)) return;
       if (res.cooldownSeconds && res.cooldownSeconds > 0) {
         setWaiterCooldownUntil(Date.now() + res.cooldownSeconds * 1000);
       }
@@ -879,8 +948,11 @@ export function LiveCustomerApp({
   };
 
   const handleMarkNotificationRead = async (notificationId: string) => {
+    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
     const res = await markCustomerNotificationRead(notificationId);
+    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
     if (!res.success) {
+      if (handleRpcErrorIfClosed(res.rpcError, session)) return;
       showToast(
         res.error || 'تعذر تحديث حالة الإشعار.',
         'fa-triangle-exclamation'

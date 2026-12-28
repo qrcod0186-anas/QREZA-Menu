@@ -50,12 +50,50 @@ import type {
   EndedSessionReason,
   FreshQrScanSignal,
 } from './services/sessionService';
+import type { RestaurantSettings } from './types/menu';
 import { calculateTotals } from './utils/pricing';
 import { QREZA_HOME_PATH } from './utils/sessionExit';
 import {
   buildInternalQrPath,
   resolveQrFromLocation,
 } from './utils/tableResolver';
+import { sanitizeImageUrl } from './utils/url';
+
+const START_SCREEN_SETTINGS: RestaurantSettings = {
+  restaurantName: 'QREZA Menu',
+  restaurantDesc: 'اطلب مباشرة من طاولتك بسهولة',
+  bannerUrl: sanitizeImageUrl(undefined),
+  isOpen: true,
+  workingHours: '',
+  features: {
+    serviceFeeEnabled: false,
+    taxEnabled: false,
+    discountEnabled: false,
+    couponsEnabled: false,
+    addonsEnabled: true,
+    sizesEnabled: true,
+    notesEnabled: true,
+    callWaiterEnabled: true,
+    requestBillEnabled: true,
+    showOrderStatusToCustomer: true,
+    showPrepTime: true,
+    showFeeBreakdownToCustomer: false,
+    minOrderEnabled: false,
+    itemAvailabilityTimeEnabled: false,
+  },
+  afterBillPolicy: 'warn_allow',
+  pricing: {
+    serviceFeeType: 'percent',
+    serviceFeeValue: 0,
+    taxPercent: 0,
+    taxInclusive: true,
+    discountType: 'fixed',
+    discountValue: 0,
+    discountScope: 'items',
+    minOrderAmount: 0,
+  },
+  coupons: [],
+};
 
 export default function App() {
   const [locationState, setLocationState] = useState(() => ({
@@ -132,7 +170,13 @@ export default function App() {
       const currentSearch =
         typeof window !== 'undefined' ? window.location.search : locationState.search;
 
-      if (currentPathname === QREZA_HOME_PATH && !currentSearch && !freshScanSignal) {
+      if (
+        currentPathname === QREZA_HOME_PATH &&
+        locationState.pathname === QREZA_HOME_PATH &&
+        !currentSearch &&
+        !locationState.search &&
+        !freshScanSignal
+      ) {
         return;
       }
 
@@ -150,6 +194,23 @@ export default function App() {
     return <PreviewCustomerApp tableResolution={resolution} />;
   }
 
+  // على الصفحة الرئيسية "/" أو عند غياب/عدم صلاحية رمز QR:
+  // لا يتم تركيب LiveCustomerApp إطلاقًا — تُعرض شاشة البداية الفعلية فقط مع زر «مسح QR بالكاميرا»
+  // دون زر «طلب النادل» أو المنيو أو السلة أو الفاتورة أو أي طلبات RPC.
+  if (!resolution.qrPayload || resolution.reason) {
+    return (
+      <>
+        <InvalidTableScreen
+          settings={START_SCREEN_SETTINGS}
+          reason={resolution.reason ?? 'missing'}
+          rawParam={resolution.rawParam}
+          onScanQrToken={handleNavigateToQr}
+        />
+        <Toast toast={homeNotice} />
+      </>
+    );
+  }
+
   const activeScanSignal =
     freshScanSignal && freshScanSignal.token === resolution.qrPayload
       ? freshScanSignal
@@ -158,7 +219,7 @@ export default function App() {
   return (
     <>
       <LiveCustomerApp
-        key={`${resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}::${activeScanSignal?.nonce ?? 0}`}
+        key={`${resolution.qrPayload}::${activeScanSignal?.nonce ?? 0}`}
         qrPayload={resolution.qrPayload}
         urlReason={resolution.reason}
         rawParam={resolution.rawParam}

@@ -71,6 +71,13 @@ export interface SubmitOrderItemPayload {
   note: string | null;
 }
 
+export interface RpcErrorMetadata {
+  message?: unknown;
+  code?: unknown;
+  details?: unknown;
+  hint?: unknown;
+}
+
 export interface SubmitOrderResult {
   success: boolean;
   batchId?: string;
@@ -78,6 +85,7 @@ export interface SubmitOrderResult {
   status?: string;
   duplicate?: boolean;
   error?: string;
+  rpcError?: RpcErrorMetadata;
 }
 
 export interface RpcActionResult {
@@ -85,6 +93,7 @@ export interface RpcActionResult {
   message?: string;
   cooldownSeconds?: number;
   error?: string;
+  rpcError?: RpcErrorMetadata;
 }
 
 export interface LiveMenuPayload {
