@@ -14,10 +14,13 @@ import {
   clearLocalLiveCart,
   clearSessionHint,
   connectTableSession,
+  INVOICE_CLOSED_USER_MESSAGE,
   loadLocalLiveCart,
+  markSessionEnded,
   saveLocalLiveCart,
   SESSION_CLOSED_USER_MESSAGE,
   TABLE_CLOSED_USER_MESSAGE,
+  type FreshQrScanSignal,
 } from '../../services/sessionService';
 import type { RealtimeCloseReason } from '../../services/realtimeService';
 import type {
@@ -62,7 +65,8 @@ interface LiveCustomerAppProps {
   qrPayload: string | null;
   urlReason: 'missing' | 'invalid' | null;
   rawParam: string | null;
-  onNavigateToQr?: (token: string) => void;
+  freshScanSignal?: FreshQrScanSignal | null;
+  onNavigateToQr?: (token: string, scanSignal: FreshQrScanSignal) => void;
 }
 
 const LIVE_FEATURES: FeatureFlags = {
@@ -124,6 +128,7 @@ export function LiveCustomerApp({
   qrPayload,
   urlReason,
   rawParam,
+  freshScanSignal,
   onNavigateToQr,
 }: LiveCustomerAppProps) {
   const configured = isSupabaseConfigured();
@@ -173,6 +178,8 @@ export function LiveCustomerApp({
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const seenRejectedIdsRef = useRef<Set<string>>(new Set());
+  // يمنع إعادة استخدام نفس إشارة المسح عند الضغط على Retry بعد استهلاكها
+  const consumedScanNonceRef = useRef<number | null>(null);
 
   const showToast = useCallback((message: string, icon = 'fa-circle-check') => {
     setToast({ message, icon, id: Date.now() });
@@ -196,10 +203,21 @@ export function LiveCustomerApp({
     (
       reason: RealtimeCloseReason,
       activeQrPayload?: string,
-      activeSessionId?: string
+      activeSessionId?: string,
+      activeAuthUid?: string
     ) => {
       if (activeQrPayload) clearSessionHint(activeQrPayload);
       if (activeSessionId) clearLocalLiveCart(activeSessionId);
+
+      // حفظ علامة انتهاء محلية عند تأكيد إغلاق الجلسة أو الفاتورة فقط (وليس عند إغلاق الطاولة إداريًا)
+      if (
+        activeQrPayload &&
+        activeAuthUid &&
+        (reason === 'session_closed' || reason === 'invoice_closed')
+      ) {
+        markSessionEnded(activeQrPayload, activeAuthUid, reason);
+      }
+
       setSession(null);
       setInvoice(null);
       setCart([]);
@@ -213,9 +231,7 @@ export function LiveCustomerApp({
         setBootError(TABLE_CLOSED_USER_MESSAGE);
         setBootState('closed');
       } else if (reason === 'invoice_closed') {
-        setBootError(
-          'أُغلقت الفاتورة الحالية لهذه الجلسة. يمكنك إعادة المحاولة للتحقق من الطاولة أو بدء جلسة جديدة.'
-        );
+        setBootError(INVOICE_CLOSED_USER_MESSAGE);
         setBootState('invoice_closed');
       } else {
         setBootError(SESSION_CLOSED_USER_MESSAGE);
@@ -254,7 +270,8 @@ export function LiveCustomerApp({
           handleSessionClosed(
             'invoice_closed',
             activeSession.qrPayload,
-            activeSession.sessionId
+            activeSession.sessionId,
+            activeSession.authUid
           );
           return;
         }
@@ -296,7 +313,22 @@ export function LiveCustomerApp({
     setBootState('loading');
     setBootError(null);
 
-    const result = await connectTableSession(qrPayload);
+    // تُمرّر إشارة المسح الفعلي مرة واحدة فقط بعد نجاح مسح QR بالكاميرا؛
+    // أما Refresh وRetry وتعديل URL فلا تحمل إشارة صالحة ولا تتجاوز علامة انتهاء الجلسة.
+    let signalForAttempt: FreshQrScanSignal | null = null;
+    if (
+      freshScanSignal &&
+      freshScanSignal.token === qrPayload &&
+      freshScanSignal.source === 'camera_qr_scan' &&
+      consumedScanNonceRef.current !== freshScanSignal.nonce
+    ) {
+      consumedScanNonceRef.current = freshScanSignal.nonce;
+      signalForAttempt = freshScanSignal;
+    }
+
+    const result = await connectTableSession(qrPayload, {
+      freshScanSignal: signalForAttempt,
+    });
     if (result.diagnostic && typeof console !== 'undefined' && console.warn) {
       console.warn('[QREZA Menu] Session connection diagnostic:', {
         stage: result.diagnostic.stage,
@@ -317,6 +349,12 @@ export function LiveCustomerApp({
       setSession(null);
       setBootError(result.error || SESSION_CLOSED_USER_MESSAGE);
       setBootState('session_closed');
+      return;
+    }
+    if (result.errorKind === 'invoice_closed') {
+      setSession(null);
+      setBootError(result.error || INVOICE_CLOSED_USER_MESSAGE);
+      setBootState('invoice_closed');
       return;
     }
     if (result.errorKind === 'auth') {
@@ -347,6 +385,7 @@ export function LiveCustomerApp({
     ]);
   }, [
     configured,
+    freshScanSignal,
     qrPayload,
     urlReason,
     refreshMenu,
@@ -371,11 +410,21 @@ export function LiveCustomerApp({
       onSessionUpdate: ({ isClosed, closeReason }) => {
         if (!isMounted) return;
         if (closeReason === 'table_closed' || isClosed) {
-          handleSessionClosed('table_closed', session.qrPayload, session.sessionId);
+          handleSessionClosed(
+            'table_closed',
+            session.qrPayload,
+            session.sessionId,
+            session.authUid
+          );
           return;
         }
         if (closeReason === 'session_closed' || closeReason === 'invoice_closed') {
-          handleSessionClosed(closeReason, session.qrPayload, session.sessionId);
+          handleSessionClosed(
+            closeReason,
+            session.qrPayload,
+            session.sessionId,
+            session.authUid
+          );
           return;
         }
         void refreshInvoice(session);

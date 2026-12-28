@@ -4,16 +4,65 @@ import type { LiveTableSession } from '../types/supabase';
 import { isValidUUID } from '../utils/uuid';
 
 const SESSION_HINT_PREFIX = 'qreza_menu_session_hint_';
+const SESSION_ENDED_PREFIX = 'qreza_menu_session_ended_';
 const LIVE_CART_PREFIX = 'qreza_menu_live_cart_';
 
 export const TABLE_CLOSED_USER_MESSAGE = 'الطاولة مغلقة حاليًا';
 export const SESSION_CLOSED_USER_MESSAGE =
-  'انتهت جلسة الطاولة الحالية. يمكنك إعادة المحاولة لفتح جلسة جديدة.';
+  'انتهت جلسة الطاولة الحالية. امسح رمز QR بالكاميرا لبدء جلسة جديدة.';
+export const INVOICE_CLOSED_USER_MESSAGE =
+  'تم إغلاق الفاتورة لهذه الجلسة. امسح رمز QR بالكاميرا للتحقق من الطاولة أو بدء جلسة جديدة.';
 
 interface SessionHint {
   sessionId: string;
   qrPayload: string;
   authUid: string;
+}
+
+export type EndedSessionReason = 'session_closed' | 'invoice_closed';
+
+export interface EndedSessionMarker {
+  qrPayload: string;
+  authUid: string;
+  reason: EndedSessionReason;
+  endedAt: number;
+}
+
+/**
+ * إشارة داخلية صريحة في الذاكرة فقط تصدر عند نجاح مسح QR بالكاميرا.
+ * هي الآلية الوحيدة المسموح بها لتجاوز علامة انتهاء الجلسة المحلية.
+ */
+export interface FreshQrScanSignal {
+  token: string;
+  source: 'camera_qr_scan';
+  nonce: number;
+}
+
+let scanSignalSeq = 0;
+
+export function createCameraScanSignal(token: string): FreshQrScanSignal {
+  scanSignalSeq += 1;
+  return {
+    token,
+    source: 'camera_qr_scan',
+    nonce: scanSignalSeq,
+  };
+}
+
+export function isValidFreshQrScanSignal(
+  signal: FreshQrScanSignal | null | undefined,
+  qrPayload: string
+): boolean {
+  if (!signal || typeof signal !== 'object') return false;
+  return (
+    signal.source === 'camera_qr_scan' &&
+    typeof signal.token === 'string' &&
+    signal.token.length > 0 &&
+    signal.token === qrPayload &&
+    typeof signal.nonce === 'number' &&
+    Number.isFinite(signal.nonce) &&
+    signal.nonce > 0
+  );
 }
 
 export interface LocalLiveCartState {
@@ -24,6 +73,7 @@ export interface LocalLiveCartState {
 export type SessionErrorKind =
   | 'table_closed'
   | 'session_closed'
+  | 'invoice_closed'
   | 'auth'
   | 'network'
   | 'rpc_error'
@@ -338,6 +388,75 @@ function getSessionHintKey(qrPayload: string): string {
   return `${SESSION_HINT_PREFIX}${encodeURIComponent(qrPayload)}`;
 }
 
+/**
+ * مفتاح علامة انتهاء الجلسة معزول تمامًا حسب هوية authUid ورمز QR معًا.
+ * لا يُخزَّن أي بيانات طلبات أو فواتير أو جلسات هنا — فقط علامة انتهاء بسيطة.
+ */
+export function getEndedSessionMarkerKey(qrPayload: string, authUid: string): string {
+  return `${SESSION_ENDED_PREFIX}${encodeURIComponent(authUid)}::${encodeURIComponent(qrPayload)}`;
+}
+
+export function markSessionEnded(
+  qrPayload: string,
+  authUid: string,
+  reason: EndedSessionReason,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): void {
+  if (!storage || !qrPayload || !authUid) return;
+  try {
+    const marker: EndedSessionMarker = {
+      qrPayload,
+      authUid,
+      reason,
+      endedAt: Date.now(),
+    };
+    storage.setItem(getEndedSessionMarkerKey(qrPayload, authUid), JSON.stringify(marker));
+  } catch {
+    // تجاهل أخطاء مساحة التخزين دون التأثير على شاشة الإغلاق
+  }
+}
+
+export function loadEndedSessionMarker(
+  qrPayload: string,
+  authUid: string,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): EndedSessionMarker | null {
+  if (!storage || !qrPayload || !authUid) return null;
+  try {
+    const raw = storage.getItem(getEndedSessionMarkerKey(qrPayload, authUid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<EndedSessionMarker>;
+    if (
+      parsed.qrPayload === qrPayload &&
+      parsed.authUid === authUid &&
+      (parsed.reason === 'session_closed' || parsed.reason === 'invoice_closed')
+    ) {
+      return {
+        qrPayload: parsed.qrPayload,
+        authUid: parsed.authUid,
+        reason: parsed.reason,
+        endedAt: typeof parsed.endedAt === 'number' ? parsed.endedAt : 0,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearEndedSessionMarker(
+  qrPayload: string,
+  authUid: string,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): void {
+  if (!storage || !qrPayload || !authUid) return;
+  try {
+    storage.removeItem(getEndedSessionMarkerKey(qrPayload, authUid));
+  } catch {
+    // تجاهل
+  }
+}
+
 function saveSessionHint(
   hint: SessionHint,
   storage: SessionStorageLike | null = getDefaultStorage()
@@ -458,21 +577,33 @@ function getDefaultDependencies(): ConnectSessionDependencies {
   };
 }
 
+function endedReasonToMessage(reason: EndedSessionReason): string {
+  return reason === 'invoice_closed'
+    ? INVOICE_CLOSED_USER_MESSAGE
+    : SESSION_CLOSED_USER_MESSAGE;
+}
+
 /**
- * استعادة جلسة عميل موجودة أو الانضمام / إنشاء جلسة للطاولة عبر QR.
- * - لا ينشئ أي جلسة محلية بديلة عند فشل الاتصال أو المصادقة أو RPC.
- * - لا يُعيد isClosed=true إلا عند دليل صريح من الخادم على إغلاق الطاولة إداريًا.
- * - عند وجود جلسة قديمة مغلقة في restore_session_customer_v1، يمسح التلميح المحلي
- *   ويستكمل نحو join_or_create_table_session_v1 للتحقق من حالة الطاولة الحالية.
+ * إدارة اتصال جلسة الطاولة مع التمييز الصارم بين:
+ * 1) أول زيارة (لا توجد علامة انتهاء ولا تلميح جلسة) ← يسمح بـ join_or_create_table_session_v1
+ * 2) استعادة جلسة مفتوحة (تلميح جلسة مفتوحة) ← يستعيد عبر restore_session_customer_v1
+ * 3) جلسة منتهية/فاتورة مغلقة (علامة انتهاء محلية مرتبطة بـ authUid + qrPayload)
+ *    ← يمنع join_or_create_table_session_v1 في Refresh وRetry
+ * 4) مسح QR فعلي جديد بالكاميرا (freshScanSignal داخلي في الذاكرة فقط)
+ *    ← الوحيد المسموح له بتجاوز علامة الانتهاء واستدعاء join_or_create_table_session_v1
  */
 export async function connectTableSession(
   qrPayload: string,
-  options?: { forceJoin?: boolean; deps?: ConnectSessionDependencies }
+  options?: {
+    freshScanSignal?: FreshQrScanSignal | null;
+    deps?: ConnectSessionDependencies;
+  }
 ): Promise<ConnectSessionResult> {
   const deps = options?.deps ?? getDefaultDependencies();
   const storage = deps.storage ?? getDefaultStorage();
+  const isFreshQrScan = isValidFreshQrScanSignal(options?.freshScanSignal, qrPayload);
 
-  // 1) المصادقة المجهولة — أي خطأ هنا يُصنف auth وليس table_closed أبدًا
+  // 1) المصادقة المجهولة — أي خطأ هنا لا يُعد إغلاقًا للطاولة ولا يكتب علامة انتهاء
   let authUid: string;
   try {
     const auth = await deps.ensureAuth();
@@ -488,18 +619,33 @@ export async function connectTableSession(
     };
   }
 
-  // 2) مزامنة جلسة Realtime — لا تُعد أبدًا إغلاقًا للطاولة
+  // 2) مزامنة جلسة Realtime — غير معطِّلة ولا تنشئ علامة انتهاء
   try {
     await deps.syncRealtime();
   } catch (err) {
     const diagnostic = createDiagnostic('realtime', err);
     if (typeof console !== 'undefined' && console.warn) {
-      console.warn('[QREZA Menu] Realtime auth sync warning:', diagnostic.rawMessage ?? diagnostic.code ?? 'unknown');
+      console.warn(
+        '[QREZA Menu] Realtime auth sync warning:',
+        diagnostic.rawMessage ?? diagnostic.code ?? 'unknown'
+      );
     }
   }
 
-  // 3) محاولة استعادة جلسة سابقة لنفس الهوية والـ QR إن وُجد تلميح محلي
-  if (!options?.forceJoin) {
+  // 3) في حال عدم وجود مسح QR فعلي جديد بالكاميرا (مثل Refresh أو Retry أو تعديل URL):
+  if (!isFreshQrScan) {
+    // 3أ) منع إنشاء جلسة جديدة تلقائيًا إذا وُجدت علامة انتهاء مؤكدة لهذه الهوية ورمز QR
+    const endedMarker = loadEndedSessionMarker(qrPayload, authUid, storage);
+    if (endedMarker) {
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: endedMarker.reason,
+        error: endedReasonToMessage(endedMarker.reason),
+      };
+    }
+
+    // 3ب) محاولة استعادة جلسة سابقة لنفس الهوية والـ QR إن وُجد تلميح محلي
     const hint = loadSessionHint(qrPayload, storage);
     if (hint && hint.authUid === authUid) {
       try {
@@ -511,14 +657,35 @@ export async function connectTableSession(
         );
 
         if (restoreError) {
-          // تعذرت استعادة التلميح القديم — نمسحه ونستكمل نحو join للتحقق من الحالة الحالية للطاولة
-          clearSessionHint(qrPayload, storage);
-        } else if (restoreData) {
+          // خطأ غير مؤكد / شبكة / صلاحيات أثناء الاستعادة:
+          // لا نحفظ علامة انتهاء خاطئة ولا ننشئ جلسة جديدة تلقائيًا
+          const diagnostic = createDiagnostic('restore', restoreError);
+          return {
+            session: null,
+            isClosed: false,
+            errorKind: 'rpc_error',
+            error: toSafeRpcUserMessage(diagnostic),
+            diagnostic,
+          };
+        }
+
+        if (restoreData) {
           const restored = mapRpcSessionResponse(restoreData, authUid, qrPayload);
           if (!restored) {
-            clearSessionHint(qrPayload, storage);
-          } else if (isTableAdministrativelyClosed(restored)) {
-            // الطاولة نفسها مغلقة إداريًا بشكل صريح من الخادم
+            return {
+              session: null,
+              isClosed: false,
+              errorKind: 'invalid_response',
+              error: 'استجابة الخادم غير مكتملة عند استعادة جلسة الطاولة.',
+              diagnostic: {
+                stage: 'mapping',
+                rawMessage: 'Missing required session identifiers during restore',
+              },
+            };
+          }
+
+          if (isTableAdministrativelyClosed(restored)) {
+            // إغلاق الطاولة إداريًا منفصل عن انتهاء الجلسة
             clearSessionHint(qrPayload, storage);
             return {
               session: null,
@@ -526,26 +693,50 @@ export async function connectTableSession(
               errorKind: 'table_closed',
               error: TABLE_CLOSED_USER_MESSAGE,
             };
-          } else if (
-            isSessionStatusClosed(restored) ||
-            normalizeStatus(restored.invoiceStatus) === 'closed'
-          ) {
-            // جلسة/فاتورة قديمة مغلقة فقط: نمسح التلميح ونتابع لـ join لمعرفة حالة الطاولة الحالية
-            clearSessionHint(qrPayload, storage);
-          } else {
-            return { session: restored, isClosed: false, error: null };
           }
-        } else {
-          clearSessionHint(qrPayload, storage);
+
+          if (isSessionStatusClosed(restored)) {
+            // تأكيد من الخادم بانتهاء الجلسة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
+            clearSessionHint(qrPayload, storage);
+            markSessionEnded(qrPayload, authUid, 'session_closed', storage);
+            return {
+              session: null,
+              isClosed: false,
+              errorKind: 'session_closed',
+              error: SESSION_CLOSED_USER_MESSAGE,
+            };
+          }
+
+          if (normalizeStatus(restored.invoiceStatus) === 'closed') {
+            // تأكيد من الخادم بإغلاق الفاتورة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
+            clearSessionHint(qrPayload, storage);
+            markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
+            return {
+              session: null,
+              isClosed: false,
+              errorKind: 'invoice_closed',
+              error: INVOICE_CLOSED_USER_MESSAGE,
+            };
+          }
+
+          return { session: restored, isClosed: false, error: null };
         }
-      } catch {
-        // فشل استعادة التلميح لا يمنع التحقق عبر join_or_create_table_session_v1
-        clearSessionHint(qrPayload, storage);
+      } catch (err) {
+        // خطأ شبكة غير مؤكد: لا نكتب علامة انتهاء ولا ننشئ جلسة جديدة تلقائيًا
+        const diagnostic = createDiagnostic('restore', err);
+        return {
+          session: null,
+          isClosed: false,
+          errorKind: 'network',
+          error: toSafeRpcUserMessage(diagnostic),
+          diagnostic,
+        };
       }
     }
   }
 
-  // 4) الانضمام إلى جلسة مفتوحة أو إنشاء جلسة جديدة عبر RPC الخادم المعتمدة
+  // 4) أول زيارة (دون تلميح أو علامة انتهاء) OR مسح QR فعلي جديد بالكاميرا:
+  //    الخادم عبر RPC ينضم للجلسة المفتوحة إن وجدت، أو ينشئ جديدة إذا كانت الطاولة مفتوحة.
   try {
     const { data: joinData, error: joinError } = await deps.rpc(
       'join_or_create_table_session_v1',
@@ -566,6 +757,7 @@ export async function connectTableSession(
           diagnostic,
         };
       }
+      // أخطاء الشبكة/المصادقة/الصلاحيات/RPC غير المؤكدة لا تنشئ علامة انتهاء خاطئة
       return {
         session: null,
         isClosed: false,
@@ -598,12 +790,18 @@ export async function connectTableSession(
 
     if (isSessionStatusClosed(session)) {
       clearSessionHint(qrPayload, storage);
+      markSessionEnded(qrPayload, authUid, 'session_closed', storage);
       return {
         session: null,
         isClosed: false,
         errorKind: 'session_closed',
         error: SESSION_CLOSED_USER_MESSAGE,
       };
+    }
+
+    // نجح الانضمام/الإنشاء لجلسة مفتوحة: نمسح أي علامة انتهاء سابقة (فقط عند نجاح الخادم بعد مسح جديد)
+    if (isFreshQrScan) {
+      clearEndedSessionMarker(qrPayload, authUid, storage);
     }
 
     saveSessionHint(
@@ -617,7 +815,7 @@ export async function connectTableSession(
 
     return { session, isClosed: false, error: null };
   } catch (err) {
-    // أي استثناء اتصال/شبكة/تشغيل هنا لا يُصنف كإغلاق للطاولة
+    // أي استثناء اتصال/شبكة/تشغيل لا يُصنف كإغلاق ولا ينشئ علامة انتهاء
     const diagnostic = createDiagnostic('join', err);
     return {
       session: null,

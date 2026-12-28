@@ -46,6 +46,7 @@ import {
   sendCartAsOrderBatch,
 } from './utils/orders';
 import { LiveCustomerApp } from './components/live/LiveCustomerApp';
+import type { FreshQrScanSignal } from './services/sessionService';
 import { calculateTotals } from './utils/pricing';
 import {
   buildInternalQrPath,
@@ -57,9 +58,14 @@ export default function App() {
     pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
     search: typeof window !== 'undefined' ? window.location.search : '',
   }));
+  // إشارة المسح الفعلي بالكاميرا محفوظة في الذاكرة فقط وتُمسح عند أي تنقل أو Refresh
+  const [freshScanSignal, setFreshScanSignal] = useState<FreshQrScanSignal | null>(
+    null
+  );
 
   useEffect(() => {
     const handlePopState = () => {
+      setFreshScanSignal(null);
       setLocationState({
         pathname: window.location.pathname,
         search: window.location.search,
@@ -76,24 +82,34 @@ export default function App() {
     [locationState.pathname, locationState.search]
   );
 
-  const handleNavigateToQr = useCallback((token: string) => {
-    const nextPath = buildInternalQrPath(token);
-    if (typeof window !== 'undefined') {
-      window.history.pushState({}, '', nextPath);
-    }
-    setLocationState({ pathname: nextPath, search: '' });
-  }, []);
+  const handleNavigateToQr = useCallback(
+    (token: string, scanSignal: FreshQrScanSignal) => {
+      const nextPath = buildInternalQrPath(token);
+      if (typeof window !== 'undefined') {
+        window.history.pushState({}, '', nextPath);
+      }
+      setFreshScanSignal(scanSignal);
+      setLocationState({ pathname: nextPath, search: '' });
+    },
+    []
+  );
 
   if (resolution.mode === 'preview') {
     return <PreviewCustomerApp tableResolution={resolution} />;
   }
 
+  const activeScanSignal =
+    freshScanSignal && freshScanSignal.token === resolution.qrPayload
+      ? freshScanSignal
+      : null;
+
   return (
     <LiveCustomerApp
-      key={resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}
+      key={`${resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}::${activeScanSignal?.nonce ?? 0}`}
       qrPayload={resolution.qrPayload}
       urlReason={resolution.reason}
       rawParam={resolution.rawParam}
+      freshScanSignal={activeScanSignal}
       onNavigateToQr={handleNavigateToQr}
     />
   );

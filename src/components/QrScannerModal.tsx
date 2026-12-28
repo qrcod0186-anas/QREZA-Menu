@@ -7,12 +7,16 @@ import {
   QrScanLock,
   stopMediaStream,
 } from '../utils/qrScanner';
+import {
+  createCameraScanSignal,
+  type FreshQrScanSignal,
+} from '../services/sessionService';
 import { extractQrezaQrToken } from '../utils/tableResolver';
 
 interface QrScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onScanSuccess: (token: string) => void;
+  onScanSuccess: (token: string, scanSignal: FreshQrScanSignal) => void;
 }
 
 type ScannerStatus = 'starting' | 'scanning' | 'error';
@@ -200,7 +204,8 @@ export function QrScannerModal({
                   if (extracted.ok) {
                     if (scanLockRef.current.tryAcquireSuccessLock()) {
                       stopCameraResources();
-                      onScanSuccessRef.current(extracted.token);
+                      const scanSignal = createCameraScanSignal(extracted.token);
+                      onScanSuccessRef.current(extracted.token, scanSignal);
                       return;
                     }
                   } else if (

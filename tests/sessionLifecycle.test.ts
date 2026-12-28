@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  clearEndedSessionMarker,
   connectTableSession,
+  createCameraScanSignal,
+  getEndedSessionMarkerKey,
   isExplicitTableClosedError,
+  isValidFreshQrScanSignal,
+  loadEndedSessionMarker,
   mapRpcSessionResponse,
+  markSessionEnded,
   TABLE_CLOSED_USER_MESSAGE,
   type ConnectSessionDependencies,
+  type FreshQrScanSignal,
   type SessionStorageLike,
 } from '../src/services/sessionService.ts';
 import { classifyRealtimeSessionEvent } from '../src/services/realtimeService.ts';
@@ -108,8 +115,10 @@ describe('isExplicitTableClosedError — رفض التصنيف الخاطئ لل
 
 describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنشاء جلسة محلية بديلة', () => {
   it('1. فشل ensureAnonymousAuth برسالة "Anonymous sign-ins are disabled" يُصنف auth وليس table_closed', async () => {
+    const storage = createMemoryStorage();
     const result = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         ensureAuth: async () => {
           throw new Error('Anonymous sign-ins are disabled');
         },
@@ -122,9 +131,10 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.notEqual(result.error, TABLE_CLOSED_USER_MESSAGE);
     assert.equal(result.diagnostic?.stage, 'auth');
     assert.equal(result.diagnostic?.rawMessage, 'Anonymous sign-ins are disabled');
+    assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
   });
 
-  it('2-5. أخطاء RPC العامة ("connection closed", "card inactive", "menu item archived", "token ended") لا تُصنف كإغلاق طاولة', async () => {
+  it('2-5. أخطاء RPC العامة ("connection closed", "card inactive", "menu item archived", "token ended") لا تُصنف كإغلاق طاولة ولا تنشئ علامة انتهاء', async () => {
     const nonClosedMessages = [
       'connection closed',
       'card inactive',
@@ -133,8 +143,10 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     ];
 
     for (const msg of nonClosedMessages) {
+      const storage = createMemoryStorage();
       const result = await connectTableSession('qr_tok_5', {
         deps: makeBaseDeps({
+          storage,
           rpc: async () => ({
             data: null,
             error: { code: 'P0001', message: msg },
@@ -147,12 +159,15 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
       assert.equal(result.session, null, `No local fallback session allowed for "${msg}"`);
       assert.notEqual(result.error, TABLE_CLOSED_USER_MESSAGE);
       assert.equal(result.diagnostic?.rawMessage, msg);
+      assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
     }
   });
 
-  it('6. خطأ RPC صريح بإغلاق الطاولة إداريًا يُصنف table_closed مع رسالة «الطاولة مغلقة حاليًا»', async () => {
+  it('6. خطأ RPC صريح بإغلاق الطاولة إداريًا يُصنف table_closed ومنفصل عن انتهاء الجلسة', async () => {
+    const storage = createMemoryStorage();
     const result = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         rpc: async () => ({
           data: null,
           error: { code: 'TABLE_CLOSED', message: 'Table is closed' },
@@ -164,69 +179,10 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.equal(result.errorKind, 'table_closed');
     assert.equal(result.error, TABLE_CLOSED_USER_MESSAGE);
     assert.equal(result.session, null);
+    assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
   });
 
-  it('7. جلسة قديمة مغلقة في restore_session_customer_v1 تمسح session_hint وتستدعي join_or_create_table_session_v1', async () => {
-    const storage = createMemoryStorage();
-    const qrPayload = 'qr_tok_table_5';
-    const hintKey = `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`;
-    storage.setItem(
-      hintKey,
-      JSON.stringify({
-        sessionId: 'old-closed-session',
-        qrPayload,
-        authUid: 'anon-uid-1',
-      })
-    );
-
-    const calledRpcs: string[] = [];
-    const result = await connectTableSession(qrPayload, {
-      deps: makeBaseDeps({
-        storage,
-        rpc: async (fn) => {
-          calledRpcs.push(fn);
-          if (fn === 'restore_session_customer_v1') {
-            return {
-              data: {
-                session: { id: 'old-closed-session', status: 'CLOSED' },
-                table: { id: 'table-5', number: '5', service_status: 'OPEN' },
-                restaurant_id: 'rest-1',
-              },
-              error: null,
-            };
-          }
-          if (fn === 'join_or_create_table_session_v1') {
-            return {
-              data: {
-                session: { id: 'new-open-session', status: 'OPEN' },
-                table: { id: 'table-5', number: '5', service_status: 'OPEN' },
-                invoice: { id: 'inv-new', status: 'OPEN' },
-                restaurant_id: 'rest-1',
-              },
-              error: null,
-            };
-          }
-          return { data: null, error: null };
-        },
-      }),
-    });
-
-    assert.deepEqual(calledRpcs, [
-      'restore_session_customer_v1',
-      'join_or_create_table_session_v1',
-    ]);
-    assert.equal(result.isClosed, false);
-    assert.equal(result.session?.sessionId, 'new-open-session');
-    assert.equal(result.session?.tableServiceStatus, 'open');
-    assert.equal(result.session?.sessionStatus, 'open');
-    // تم استبدال التلميح القديم بالجديد
-    const savedHint = JSON.parse(storage.getItem(hintKey) ?? '{}') as {
-      sessionId?: string;
-    };
-    assert.equal(savedHint.sessionId, 'new-open-session');
-  });
-
-  it('8. استجابة RPC متداخلة تفصل tableServiceStatus عن sessionStatus وعن invoiceStatus وتطبّع الأحرف', () => {
+  it('استجابة RPC متداخلة تفصل tableServiceStatus عن sessionStatus وعن invoiceStatus وتطبّع الأحرف', () => {
     const mapped = mapRpcSessionResponse(
       {
         status: 'CLOSED',
@@ -246,9 +202,11 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.equal(mapped.status, 'open');
   });
 
-  it('8b. join يُرجع جلسة مغلقة بينما الطاولة مفتوحة إداريًا -> session_closed وليس table_closed', async () => {
+  it('join يُرجع جلسة مغلقة بينما الطاولة مفتوحة إداريًا -> session_closed ويحفظ علامة انتهاء', async () => {
+    const storage = createMemoryStorage();
     const result = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         rpc: async () => ({
           data: {
             restaurant_id: 'rest-1',
@@ -265,11 +223,17 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.equal(result.errorKind, 'session_closed');
     assert.equal(result.session, null);
     assert.notEqual(result.error, TABLE_CLOSED_USER_MESSAGE);
+    assert.equal(
+      loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage)?.reason,
+      'session_closed'
+    );
   });
 
-  it('8c. join يُرجع table.service_status = closed -> table_closed صريح', async () => {
+  it('join يُرجع table.service_status = closed -> table_closed صريح دون علامة انتهاء جلسة', async () => {
+    const storage = createMemoryStorage();
     const result = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         rpc: async () => ({
           data: {
             restaurant_id: 'rest-1',
@@ -285,11 +249,14 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.equal(result.errorKind, 'table_closed');
     assert.equal(result.error, TABLE_CLOSED_USER_MESSAGE);
     assert.equal(result.session, null);
+    assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
   });
 
-  it('9. فشل الشبكة أو استجابة ناقصة أو تعذر syncRealtime لا ينشئ جلسة محلية بديلة ولا يُظهر إغلاق طاولة', async () => {
+  it('فشل الشبكة أو استجابة ناقصة أو تعذر syncRealtime لا ينشئ جلسة محلية بديلة ولا ينشئ علامة انتهاء', async () => {
+    const storage = createMemoryStorage();
     const networkFailure = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         rpc: async () => {
           throw new Error('fetch failed: connection closed');
         },
@@ -299,18 +266,22 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.equal(networkFailure.isClosed, false);
     assert.equal(networkFailure.errorKind, 'network');
     assert.notEqual(networkFailure.error, TABLE_CLOSED_USER_MESSAGE);
+    assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
 
     const incompleteResponse = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         rpc: async () => ({ data: { ok: true }, error: null }),
       }),
     });
     assert.equal(incompleteResponse.session, null);
     assert.equal(incompleteResponse.isClosed, false);
     assert.equal(incompleteResponse.errorKind, 'invalid_response');
+    assert.equal(loadEndedSessionMarker('qr_tok_5', 'anon-uid-1', storage), null);
 
     const realtimeWarnButJoinOk = await connectTableSession('qr_tok_5', {
       deps: makeBaseDeps({
+        storage,
         syncRealtime: async () => {
           throw new Error('Realtime channel disabled');
         },
@@ -345,6 +316,353 @@ describe('connectTableSession — تتبع Auth وrestore وjoin وعدم إنش
     assert.ok(result.diagnostic?.rawMessage?.includes('[REDACTED]'));
     assert.ok(result.diagnostic?.rawMessage?.includes('[JWT_REDACTED]'));
     assert.ok(!result.diagnostic?.rawMessage?.includes('secret_tok_123'));
+  });
+});
+
+describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلاق الكاشير', () => {
+  it('1. استعادة جلسة مفتوحة تنجح عبر restore_session_customer_v1 دون استدعاء join', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_open_5';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-open', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const result = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't5', number: '5', service_status: 'open' },
+              session: { id: 'sess-open', status: 'open' },
+              invoice: { id: 'inv-open', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(result.session?.sessionId, 'sess-open');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('2-4. الجلسة المغلقة في restore تمنع join_or_create، وRefresh وRetry لا يتجاوزان علامة الانتهاء', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_closed_5';
+    const hintKey = `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`;
+    storage.setItem(
+      hintKey,
+      JSON.stringify({ sessionId: 'sess-old', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const rpc: ConnectSessionDependencies['rpc'] = async (fn) => {
+      calls.push(fn);
+      if (fn === 'restore_session_customer_v1') {
+        return {
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'OPEN' },
+            session: { id: 'sess-old', status: 'CLOSED' },
+            invoice: { id: 'inv-old', status: 'CLOSED' },
+          },
+          error: null,
+        };
+      }
+      throw new Error(`join_or_create_table_session_v1 should NOT be called, got: ${fn}`);
+    };
+
+    // المحاولة الأولى (اكتشاف الإغلاق من restore)
+    const first = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({ storage, rpc }),
+    });
+    assert.equal(first.session, null);
+    assert.equal(first.isClosed, false);
+    assert.equal(first.errorKind, 'session_closed');
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(
+      loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage)?.reason,
+      'session_closed'
+    );
+
+    // Refresh بعد الإغلاق (بدون freshScanSignal)
+    calls.length = 0;
+    const afterRefresh = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({ storage, rpc }),
+    });
+    assert.equal(afterRefresh.session, null);
+    assert.equal(afterRefresh.errorKind, 'session_closed');
+    assert.deepEqual(calls, []);
+    assert.ok(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage));
+
+    // Retry بعد الإغلاق (بدون freshScanSignal أو بإشارة غير مطابقة)
+    calls.length = 0;
+    const forgedSignal = {
+      token: qrPayload,
+      source: 'url_param',
+      nonce: 99,
+    } as unknown as FreshQrScanSignal;
+    assert.equal(isValidFreshQrScanSignal(forgedSignal, qrPayload), false);
+
+    const afterRetry = await connectTableSession(qrPayload, {
+      freshScanSignal: forgedSignal,
+      deps: makeBaseDeps({ storage, rpc }),
+    });
+    assert.equal(afterRetry.session, null);
+    assert.equal(afterRetry.errorKind, 'session_closed');
+    assert.deepEqual(calls, []);
+    assert.ok(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage));
+  });
+
+  it('5. مسح QR جديد بالكاميرا يتجاوز علامة الانتهاء وينشئ جلسة جديدة إذا كانت الطاولة مفتوحة', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_rescan_5';
+    markSessionEnded(qrPayload, 'anon-uid-1', 'session_closed', storage);
+
+    const calls: string[] = [];
+    const scanSignal = createCameraScanSignal(qrPayload);
+    const result = await connectTableSession(qrPayload, {
+      freshScanSignal: scanSignal,
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't5', number: '5', service_status: 'OPEN' },
+              session: { id: 'sess-new', status: 'OPEN' },
+              invoice: { id: 'inv-new', status: 'OPEN' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['join_or_create_table_session_v1']);
+    assert.equal(result.session?.sessionId, 'sess-new');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('6. المسح الجديد ينضم للجلسة المفتوحة الموجودة على الخادم بدل إنشاء جلسة أخرى', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_join_existing_5';
+    markSessionEnded(qrPayload, 'anon-uid-1', 'invoice_closed', storage);
+
+    const scanSignal = createCameraScanSignal(qrPayload);
+    const calls: string[] = [];
+    const result = await connectTableSession(qrPayload, {
+      freshScanSignal: scanSignal,
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn, args) => {
+          calls.push(`${fn}:${String(args.p_qr_payload)}`);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't5', number: '5', service_status: 'open' },
+              session: { id: 'sess-existing-open', status: 'open' },
+              invoice: { id: 'inv-existing-open', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['join_or_create_table_session_v1:qr_join_existing_5']);
+    assert.equal(result.session?.sessionId, 'sess-existing-open');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('7. عزل علامات الانتهاء بين رموز QR المختلفة', async () => {
+    const storage = createMemoryStorage();
+    markSessionEnded('qr_table_5', 'anon-uid-1', 'session_closed', storage);
+
+    assert.notEqual(
+      getEndedSessionMarkerKey('qr_table_5', 'anon-uid-1'),
+      getEndedSessionMarkerKey('qr_table_6', 'anon-uid-1')
+    );
+
+    const calls: string[] = [];
+    const table6Result = await connectTableSession('qr_table_6', {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't6', number: '6', service_status: 'open' },
+              session: { id: 'sess-6', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['join_or_create_table_session_v1']);
+    assert.equal(table6Result.session?.sessionId, 'sess-6');
+    assert.ok(loadEndedSessionMarker('qr_table_5', 'anon-uid-1', storage));
+  });
+
+  it('8. عزل علامات الانتهاء بين هويات authUid المختلفة', async () => {
+    const storage = createMemoryStorage();
+    markSessionEnded('qr_table_5', 'uid-user-A', 'session_closed', storage);
+
+    assert.notEqual(
+      getEndedSessionMarkerKey('qr_table_5', 'uid-user-A'),
+      getEndedSessionMarkerKey('qr_table_5', 'uid-user-B')
+    );
+
+    const userBResult = await connectTableSession('qr_table_5', {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-user-B' }),
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'open' },
+            session: { id: 'sess-for-B', status: 'open' },
+          },
+          error: null,
+        }),
+      }),
+    });
+
+    assert.equal(userBResult.session?.sessionId, 'sess-for-B');
+    assert.ok(loadEndedSessionMarker('qr_table_5', 'uid-user-A', storage));
+  });
+
+  it('9. أخطاء الشبكة والمصادقة والصلاحيات أثناء restore لا تنشئ علامة انتهاء ولا تستدعي join', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_restore_err_5';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-open', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const rpcErr = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: null,
+            error: { code: '42501', message: 'permission denied' },
+          };
+        },
+      }),
+    });
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(rpcErr.errorKind, 'rpc_error');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+
+    calls.length = 0;
+    const netErr = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          throw new Error('Network unreachable');
+        },
+      }),
+    });
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(netErr.errorKind, 'network');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('10. إغلاق الطاولة إداريًا في restore منفصل عن انتهاء الجلسة ولا يكتب علامة انتهاء جلسة', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_admin_closed_5';
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-x', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const result = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'CLOSED' },
+            session: { id: 'sess-x', status: 'OPEN' },
+          },
+          error: null,
+        }),
+      }),
+    });
+
+    assert.equal(result.isClosed, true);
+    assert.equal(result.errorKind, 'table_closed');
+    assert.equal(result.error, TABLE_CLOSED_USER_MESSAGE);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+  });
+
+  it('11. حدث Realtime لإغلاق الجلسة/الفاتورة يحفظ علامة الانتهاء ثم Refresh لا ينشئ جلسة جديدة', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_rt_closed_5';
+    const authUid = 'anon-uid-1';
+
+    const closeReason = classifyRealtimeSessionEvent({
+      event: 'session_closed',
+      payload: { session: { status: 'closed' } },
+    });
+    assert.equal(closeReason, 'session_closed');
+
+    // محاكاة ما ينفذه LiveCustomerApp.handleSessionClosed عند وصول حدث Realtime
+    markSessionEnded(qrPayload, authUid, 'session_closed', storage);
+
+    const calls: string[] = [];
+    const afterRefresh = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return { data: null, error: null };
+        },
+      }),
+    });
+
+    assert.equal(afterRefresh.session, null);
+    assert.equal(afterRefresh.errorKind, 'session_closed');
+    assert.deepEqual(calls, []);
+
+    // مسح العلامة صريحًا في الاختبار فقط للتحقق من helper
+    clearEndedSessionMarker(qrPayload, authUid, storage);
+    assert.equal(loadEndedSessionMarker(qrPayload, authUid, storage), null);
+  });
+
+  it('فشل مسح QR جديد بخطأ شبكة لا يمسح علامة الانتهاء القائمة', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_keep_marker_5';
+    markSessionEnded(qrPayload, 'anon-uid-1', 'session_closed', storage);
+
+    const scanSignal = createCameraScanSignal(qrPayload);
+    const result = await connectTableSession(qrPayload, {
+      freshScanSignal: scanSignal,
+      deps: makeBaseDeps({
+        storage,
+        rpc: async () => {
+          throw new Error('offline');
+        },
+      }),
+    });
+
+    assert.equal(result.session, null);
+    assert.equal(result.errorKind, 'network');
+    assert.ok(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage));
   });
 });
 

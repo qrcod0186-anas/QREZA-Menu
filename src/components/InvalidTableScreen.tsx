@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BANNER_FALLBACK_URL } from '../data/restaurantConfig';
 import type { RestaurantSettings } from '../types/menu';
 import { sanitizeImageUrl } from '../utils/url';
+import type { FreshQrScanSignal } from '../services/sessionService';
 import { QrScannerModal } from './QrScannerModal';
 
 export type InvalidTableReason =
@@ -22,7 +23,7 @@ interface InvalidTableScreenProps {
   errorMessage?: string | null;
   isPreviewMode?: boolean;
   onRetry?: () => void;
-  onScanQrToken?: (token: string) => void;
+  onScanQrToken?: (token: string, scanSignal: FreshQrScanSignal) => void;
 }
 
 export function InvalidTableScreen({
@@ -63,19 +64,19 @@ export function InvalidTableScreen({
     title = 'انتهت جلسة الطاولة الحالية';
     description =
       errorMessage ||
-      'أُغلقت جلسة الطلب السابقة لهذه الطاولة. اضغط إعادة المحاولة للتحقق من حالة الطاولة وبدء جلسة جديدة.';
+      'أُغلقت جلسة الطلب السابقة لهذه الطاولة. امسح رمز QR بالكاميرا لبدء جلسة جديدة.';
     boxTitle = 'حالة الجلسة';
     boxText =
-      'انتهاء الجلسة السابقة لا يعني أن الطاولة مغلقة إداريًا؛ يتم التحقق مباشرة من الخادم.';
+      'انتهاء الجلسة السابقة لا يعني أن الطاولة مغلقة إداريًا؛ إعادة تحميل الصفحة لا تنشئ جلسة جديدة إلا بعد مسح QR فعلي.';
   } else if (reason === 'invoice_closed') {
     iconClass = 'fa-solid fa-receipt';
     title = 'تم إغلاق الفاتورة';
     description =
       errorMessage ||
-      'أُغلقت الفاتورة الحالية لهذه الجلسة. يمكنك إعادة المحاولة أو مسح رمز QR لبدء جلسة طلب جديدة إذا كانت الطاولة متاحة.';
+      'أُغلقت الفاتورة الحالية لهذه الجلسة. امسح رمز QR بالكاميرا للتحقق من الطاولة أو بدء جلسة طلب جديدة.';
     boxTitle = 'حالة الفاتورة';
     boxText =
-      'إغلاق الفاتورة يخص الحساب السابق فقط ولا يعني بالضرورة إغلاق الطاولة إداريًا.';
+      'إغلاق الفاتورة يخص الحساب السابق فقط ولا يعني إغلاق الطاولة إداريًا؛ يلزم مسح QR جديد لبدء جلسة أخرى.';
   } else if (reason === 'auth_error') {
     iconClass = 'fa-solid fa-shield-halved';
     title = 'تعذر تأمين جلسة الزائر';
@@ -228,9 +229,9 @@ export function InvalidTableScreen({
         <QrScannerModal
           isOpen={isScannerOpen}
           onClose={() => setIsScannerOpen(false)}
-          onScanSuccess={(token) => {
+          onScanSuccess={(token, scanSignal) => {
             setIsScannerOpen(false);
-            onScanQrToken(token);
+            onScanQrToken(token, scanSignal);
           }}
         />
       )}
