@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { BANNER_FALLBACK_URL } from '../data/restaurantConfig';
 import type { RestaurantSettings } from '../types/menu';
 import { sanitizeImageUrl } from '../utils/url';
+import { QrScannerModal } from './QrScannerModal';
 
 export type InvalidTableReason =
   | 'missing'
@@ -20,6 +22,7 @@ interface InvalidTableScreenProps {
   errorMessage?: string | null;
   isPreviewMode?: boolean;
   onRetry?: () => void;
+  onScanQrToken?: (token: string) => void;
 }
 
 export function InvalidTableScreen({
@@ -29,7 +32,9 @@ export function InvalidTableScreen({
   errorMessage,
   isPreviewMode = false,
   onRetry,
+  onScanQrToken,
 }: InvalidTableScreenProps) {
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
   const bannerSrc = sanitizeImageUrl(settings.bannerUrl, BANNER_FALLBACK_URL);
 
   let iconClass = 'fa-solid fa-qrcode';
@@ -171,6 +176,23 @@ export function InvalidTableScreen({
             {description}
           </p>
 
+          {onScanQrToken &&
+            !isPreviewMode &&
+            (reason === 'missing' ||
+              reason === 'invalid' ||
+              reason === 'closed' ||
+              reason === 'session_closed' ||
+              reason === 'invoice_closed') && (
+              <button
+                type="button"
+                onClick={() => setIsScannerOpen(true)}
+                className="mt-5 w-full max-w-xs py-3 px-5 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-xs sm:text-sm font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg"
+              >
+                <i className="fa-solid fa-camera" />
+                <span>مسح QR بالكاميرا</span>
+              </button>
+            )}
+
           {onRetry &&
             (reason === 'network_error' ||
               reason === 'auth_error' ||
@@ -180,7 +202,7 @@ export function InvalidTableScreen({
               <button
                 type="button"
                 onClick={onRetry}
-                className="mt-5 px-5 py-2.5 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-xs font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center gap-2 shadow-lg"
+                className="mt-3 px-5 py-2.5 rounded-xl bg-charcoal border border-gold/45 text-gold-light text-xs font-bold hover:bg-gold/15 active:scale-95 transition-all flex items-center gap-2"
               >
                 <i className="fa-solid fa-rotate-right" />
                 <span>إعادة المحاولة</span>
@@ -201,6 +223,17 @@ export function InvalidTableScreen({
           </div>
         </main>
       </div>
+
+      {onScanQrToken && (
+        <QrScannerModal
+          isOpen={isScannerOpen}
+          onClose={() => setIsScannerOpen(false)}
+          onScanSuccess={(token) => {
+            setIsScannerOpen(false);
+            onScanQrToken(token);
+          }}
+        />
+      )}
     </div>
   );
 }

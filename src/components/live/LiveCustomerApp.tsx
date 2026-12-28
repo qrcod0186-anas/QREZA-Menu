@@ -62,6 +62,7 @@ interface LiveCustomerAppProps {
   qrPayload: string | null;
   urlReason: 'missing' | 'invalid' | null;
   rawParam: string | null;
+  onNavigateToQr?: (token: string) => void;
 }
 
 const LIVE_FEATURES: FeatureFlags = {
@@ -123,6 +124,7 @@ export function LiveCustomerApp({
   qrPayload,
   urlReason,
   rawParam,
+  onNavigateToQr,
 }: LiveCustomerAppProps) {
   const configured = isSupabaseConfigured();
 
@@ -463,6 +465,7 @@ export function LiveCustomerApp({
         settings={liveSettings}
         reason={urlReason ?? 'missing'}
         rawParam={rawParam}
+        onScanQrToken={onNavigateToQr}
       />
     );
   }
@@ -496,6 +499,7 @@ export function LiveCustomerApp({
         rawParam={rawParam}
         errorMessage={bootError || TABLE_CLOSED_USER_MESSAGE}
         onRetry={() => void bootstrap()}
+        onScanQrToken={onNavigateToQr}
       />
     );
   }
@@ -508,6 +512,7 @@ export function LiveCustomerApp({
         rawParam={rawParam}
         errorMessage={bootError || SESSION_CLOSED_USER_MESSAGE}
         onRetry={() => void bootstrap()}
+        onScanQrToken={onNavigateToQr}
       />
     );
   }
@@ -520,6 +525,7 @@ export function LiveCustomerApp({
         rawParam={rawParam}
         errorMessage={bootError}
         onRetry={() => void bootstrap()}
+        onScanQrToken={onNavigateToQr}
       />
     );
   }

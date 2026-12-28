@@ -119,6 +119,121 @@ export function resolveQrFromLocation(
   };
 }
 
+export type QrExtractResult =
+  | { ok: true; token: string; path: string }
+  | { ok: false; error: string };
+
+const QREZA_HOST_REGEX = /(?:^|[.-])qreza(?:[.-]|$)/i;
+const RAW_TOKEN_REGEX = /^[A-Za-z0-9._~-]{4,512}$/;
+const UNSAFE_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
+
+export function buildInternalQrPath(token: string): string {
+  return `/q/${encodeURIComponent(token)}`;
+}
+
+/**
+ * استخراج والتحقق من رمز QR المقروء بالكاميرا قبل توجيه الزائر داخليًا.
+ * - يقبل رابط QREZA بصيغة /q/{token} (سواءً من نفس النطاق أو نطاق QREZA Visitor/Menu)
+ * - يقبل المسار الداخلي /q/{token}
+ * - يقبل الرمز الخام الآمن (دون مسافات أو مخططات روابط أو محاولات تنقل مسار)
+ * - يرفض الروابط الخارجية العشوائية ولا يفتح أي رابط خارجي أبدًا.
+ */
+export function extractQrezaQrToken(
+  rawScannedText: string,
+  options?: { currentHostname?: string }
+): QrExtractResult {
+  const trimmed = typeof rawScannedText === 'string' ? rawScannedText.trim() : '';
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: 'تعذر قراءة رمز QR. يرجى توجيه الكاميرا نحو الرمز بوضوح.',
+    };
+  }
+  if (trimmed.length > 1024) {
+    return {
+      ok: false,
+      error: 'رمز QR غير صالح أو لا يخص QREZA.',
+    };
+  }
+
+  // مسار داخلي مباشر /q/{token}
+  if (trimmed.startsWith('/q/')) {
+    const cleanPath = trimmed.split('?')[0].split('#')[0];
+    const match = QR_PATH_REGEX.exec(cleanPath);
+    if (!match) {
+      return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+    }
+    const token = sanitizeQrToken(match[1]);
+    if (!token) {
+      return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+    }
+    return { ok: true, token, path: buildInternalQrPath(token) };
+  }
+
+  // رابط كامل — يُقبل فقط إذا كان http/https ومن نفس النطاق أو نطاق QREZA وبمسار /q/{token}
+  if (UNSAFE_SCHEME_REGEX.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+    }
+
+    const currentHost = (
+      options?.currentHostname ??
+      (typeof window !== 'undefined' ? window.location.hostname : '')
+    )
+      .trim()
+      .toLowerCase();
+    const scannedHost = parsed.hostname.trim().toLowerCase();
+
+    const isAllowedHost =
+      (Boolean(currentHost) && scannedHost === currentHost) ||
+      QREZA_HOST_REGEX.test(scannedHost);
+
+    if (!isAllowedHost) {
+      return {
+        ok: false,
+        error: 'رمز QR لا يخص QREZA. يرجى مسح الرمز الموجود على الطاولة.',
+      };
+    }
+
+    const match = QR_PATH_REGEX.exec(parsed.pathname.trim());
+    if (!match) {
+      return {
+        ok: false,
+        error: 'رمز QR غير صالح أو لا يخص QREZA.',
+      };
+    }
+
+    const token = sanitizeQrToken(match[1]);
+    if (!token) {
+      return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+    }
+
+    return { ok: true, token, path: buildInternalQrPath(token) };
+  }
+
+  // رمز خام (Raw Token)
+  if (!RAW_TOKEN_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'رمز QR غير صالح أو لا يخص QREZA.',
+    };
+  }
+
+  const token = sanitizeQrToken(trimmed);
+  if (!token) {
+    return { ok: false, error: 'رمز QR غير صالح أو لا يخص QREZA.' };
+  }
+
+  return { ok: true, token, path: buildInternalQrPath(token) };
+}
+
 /**
  * دالة توافقية للوحدات القديمة في وضع Preview فقط.
  */

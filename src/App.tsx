@@ -47,10 +47,42 @@ import {
 } from './utils/orders';
 import { LiveCustomerApp } from './components/live/LiveCustomerApp';
 import { calculateTotals } from './utils/pricing';
-import { resolveQrFromLocation } from './utils/tableResolver';
+import {
+  buildInternalQrPath,
+  resolveQrFromLocation,
+} from './utils/tableResolver';
 
 export default function App() {
-  const resolution = useMemo(() => resolveQrFromLocation(), []);
+  const [locationState, setLocationState] = useState(() => ({
+    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
+    search: typeof window !== 'undefined' ? window.location.search : '',
+  }));
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setLocationState({
+        pathname: window.location.pathname,
+        search: window.location.search,
+      });
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, []);
+
+  const resolution = useMemo(
+    () => resolveQrFromLocation(locationState.pathname, locationState.search),
+    [locationState.pathname, locationState.search]
+  );
+
+  const handleNavigateToQr = useCallback((token: string) => {
+    const nextPath = buildInternalQrPath(token);
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', nextPath);
+    }
+    setLocationState({ pathname: nextPath, search: '' });
+  }, []);
 
   if (resolution.mode === 'preview') {
     return <PreviewCustomerApp tableResolution={resolution} />;
@@ -58,9 +90,11 @@ export default function App() {
 
   return (
     <LiveCustomerApp
+      key={resolution.qrPayload ?? `no-qr-${resolution.reason ?? 'missing'}`}
       qrPayload={resolution.qrPayload}
       urlReason={resolution.reason}
       rawParam={resolution.rawParam}
+      onNavigateToQr={handleNavigateToQr}
     />
   );
 }
