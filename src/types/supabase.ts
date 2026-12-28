@@ -9,6 +9,9 @@ export interface LiveTableSession {
   tableName: string;
   tableNumber: string;
   status: 'open' | 'bill_requested' | 'closed' | string;
+  tableServiceStatus?: 'open' | 'closed' | string;
+  sessionStatus?: 'open' | 'bill_requested' | 'closed' | string;
+  invoiceStatus?: 'open' | 'bill_requested' | 'closed' | string;
   restaurantName?: string;
   restaurantDesc?: string;
   bannerUrl?: string;

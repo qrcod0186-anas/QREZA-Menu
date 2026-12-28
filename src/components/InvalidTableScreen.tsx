@@ -6,6 +6,9 @@ export type InvalidTableReason =
   | 'missing'
   | 'invalid'
   | 'closed'
+  | 'session_closed'
+  | 'invoice_closed'
+  | 'auth_error'
   | 'loading'
   | 'config_missing'
   | 'network_error';
@@ -46,10 +49,37 @@ export function InvalidTableScreen({
     title = 'الطاولة مغلقة حاليًا';
     description =
       errorMessage ||
-      'تم إغلاق جلسة هذه الطاولة إداريًا من قِبل المطعم. يرجى التواصل مع طاقم الخدمة أو إعادة مسح رمز QR عند إعادة فتح الطاولة.';
+      'تم إغلاق هذه الطاولة إداريًا من قِبل المطعم. يرجى التواصل مع طاقم الخدمة أو إعادة مسح رمز QR عند إعادة فتح الطاولة.';
+    boxTitle = 'حالة الطاولة';
+    boxText =
+      'لضمان دقة الفواتير، لا يمكن إرسال طلبات أو الانضمام إلى طاولة مغلقة إداريًا.';
+  } else if (reason === 'session_closed') {
+    iconClass = 'fa-solid fa-clock-rotate-left';
+    title = 'انتهت جلسة الطاولة الحالية';
+    description =
+      errorMessage ||
+      'أُغلقت جلسة الطلب السابقة لهذه الطاولة. اضغط إعادة المحاولة للتحقق من حالة الطاولة وبدء جلسة جديدة.';
     boxTitle = 'حالة الجلسة';
     boxText =
-      'لضمان دقة الفواتير، لا يمكن إرسال طلبات أو الانضمام إلى طاولة مغلقة.';
+      'انتهاء الجلسة السابقة لا يعني أن الطاولة مغلقة إداريًا؛ يتم التحقق مباشرة من الخادم.';
+  } else if (reason === 'invoice_closed') {
+    iconClass = 'fa-solid fa-receipt';
+    title = 'تم إغلاق الفاتورة';
+    description =
+      errorMessage ||
+      'أُغلقت الفاتورة الحالية لهذه الجلسة. يمكنك إعادة المحاولة أو مسح رمز QR لبدء جلسة طلب جديدة إذا كانت الطاولة متاحة.';
+    boxTitle = 'حالة الفاتورة';
+    boxText =
+      'إغلاق الفاتورة يخص الحساب السابق فقط ولا يعني بالضرورة إغلاق الطاولة إداريًا.';
+  } else if (reason === 'auth_error') {
+    iconClass = 'fa-solid fa-shield-halved';
+    title = 'تعذر تأمين جلسة الزائر';
+    description =
+      errorMessage ||
+      'تعذر إنشاء جلسة مصادقة آمنة مع الخادم حاليًا. يرجى المحاولة مجدداً.';
+    boxTitle = 'حالة المصادقة';
+    boxText =
+      'لا يتم إنشاء جلسة محلية بديلة ولا يُفترض أن الطاولة مغلقة عند فشل المصادقة.';
   } else if (reason === 'loading') {
     iconClass = 'fa-solid fa-circle-notch fa-spin';
     title = 'جاري فتح الطاولة...';
@@ -113,7 +143,9 @@ export function InvalidTableScreen({
             className={`w-16 h-16 rounded-2xl border flex items-center justify-center text-2xl mb-4 shadow-[0_0_25px_rgba(212,175,55,0.18)] ${
               reason === 'closed'
                 ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                : 'bg-gold/10 border-gold/40 text-gold'
+                : reason === 'session_closed' || reason === 'invoice_closed'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : 'bg-gold/10 border-gold/40 text-gold'
             }`}
           >
             <i className={iconClass} />
@@ -121,7 +153,11 @@ export function InvalidTableScreen({
 
           <h1
             className={`text-lg font-bold mb-2 ${
-              reason === 'closed' ? 'text-red-300' : 'text-gold-gradient'
+              reason === 'closed'
+                ? 'text-red-300'
+                : reason === 'session_closed' || reason === 'invoice_closed'
+                  ? 'text-amber-300'
+                  : 'text-gold-gradient'
             }`}
           >
             {title}
@@ -135,16 +171,21 @@ export function InvalidTableScreen({
             {description}
           </p>
 
-          {onRetry && (reason === 'network_error' || reason === 'closed') && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="mt-5 px-5 py-2.5 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-xs font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center gap-2 shadow-lg"
-            >
-              <i className="fa-solid fa-rotate-right" />
-              <span>إعادة المحاولة</span>
-            </button>
-          )}
+          {onRetry &&
+            (reason === 'network_error' ||
+              reason === 'auth_error' ||
+              reason === 'closed' ||
+              reason === 'session_closed' ||
+              reason === 'invoice_closed') && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="mt-5 px-5 py-2.5 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-xs font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center gap-2 shadow-lg"
+              >
+                <i className="fa-solid fa-rotate-right" />
+                <span>إعادة المحاولة</span>
+              </button>
+            )}
 
           <div className="mt-6 w-full max-w-xs rounded-2xl bg-charcoal border border-gold/25 p-4 text-[11px] text-neutral-400 space-y-1.5">
             <div className="flex items-center justify-center gap-2 text-gold-light font-bold">

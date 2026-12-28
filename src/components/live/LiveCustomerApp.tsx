@@ -16,7 +16,10 @@ import {
   connectTableSession,
   loadLocalLiveCart,
   saveLocalLiveCart,
+  SESSION_CLOSED_USER_MESSAGE,
+  TABLE_CLOSED_USER_MESSAGE,
 } from '../../services/sessionService';
+import type { RealtimeCloseReason } from '../../services/realtimeService';
 import type {
   CartItem,
   FeatureFlags,
@@ -124,7 +127,13 @@ export function LiveCustomerApp({
   const configured = isSupabaseConfigured();
 
   const [bootState, setBootState] = useState<
-    'loading' | 'ready' | 'closed' | 'error'
+    | 'loading'
+    | 'ready'
+    | 'closed'
+    | 'session_closed'
+    | 'invoice_closed'
+    | 'auth_error'
+    | 'error'
   >(() => {
     if (!qrPayload || urlReason) return 'error';
     if (!configured) return 'error';
@@ -182,7 +191,11 @@ export function LiveCustomerApp({
   }, []);
 
   const handleSessionClosed = useCallback(
-    (activeQrPayload?: string, activeSessionId?: string) => {
+    (
+      reason: RealtimeCloseReason,
+      activeQrPayload?: string,
+      activeSessionId?: string
+    ) => {
       if (activeQrPayload) clearSessionHint(activeQrPayload);
       if (activeSessionId) clearLocalLiveCart(activeSessionId);
       setSession(null);
@@ -193,8 +206,19 @@ export function LiveCustomerApp({
       setIsOrderStatusOpen(false);
       setIsBillOpen(false);
       setIsWaiterOpen(false);
-      setBootError('الطاولة مغلقة حاليًا');
-      setBootState('closed');
+
+      if (reason === 'table_closed') {
+        setBootError(TABLE_CLOSED_USER_MESSAGE);
+        setBootState('closed');
+      } else if (reason === 'invoice_closed') {
+        setBootError(
+          'أُغلقت الفاتورة الحالية لهذه الجلسة. يمكنك إعادة المحاولة للتحقق من الطاولة أو بدء جلسة جديدة.'
+        );
+        setBootState('invoice_closed');
+      } else {
+        setBootError(SESSION_CLOSED_USER_MESSAGE);
+        setBootState('session_closed');
+      }
     },
     []
   );
@@ -225,7 +249,11 @@ export function LiveCustomerApp({
       try {
         const nextInvoice = await fetchSharedInvoice(activeSession.sessionId);
         if (nextInvoice.status.toLowerCase() === 'closed') {
-          handleSessionClosed(activeSession.qrPayload, activeSession.sessionId);
+          handleSessionClosed(
+            'invoice_closed',
+            activeSession.qrPayload,
+            activeSession.sessionId
+          );
           return;
         }
         setInvoice(nextInvoice);
@@ -267,10 +295,32 @@ export function LiveCustomerApp({
     setBootError(null);
 
     const result = await connectTableSession(qrPayload);
-    if (result.isClosed) {
+    if (result.diagnostic && typeof console !== 'undefined' && console.warn) {
+      console.warn('[QREZA Menu] Session connection diagnostic:', {
+        stage: result.diagnostic.stage,
+        code: result.diagnostic.code,
+        rawMessage: result.diagnostic.rawMessage,
+        details: result.diagnostic.details,
+        hint: result.diagnostic.hint,
+      });
+    }
+
+    if (result.isClosed && result.errorKind === 'table_closed') {
       setSession(null);
-      setBootError('الطاولة مغلقة حاليًا');
+      setBootError(TABLE_CLOSED_USER_MESSAGE);
       setBootState('closed');
+      return;
+    }
+    if (result.errorKind === 'session_closed') {
+      setSession(null);
+      setBootError(result.error || SESSION_CLOSED_USER_MESSAGE);
+      setBootState('session_closed');
+      return;
+    }
+    if (result.errorKind === 'auth') {
+      setSession(null);
+      setBootError(result.error || 'تعذر تأمين جلسة الزائر.');
+      setBootState('auth_error');
       return;
     }
     if (!result.session) {
@@ -316,10 +366,14 @@ export function LiveCustomerApp({
       sessionId: session.sessionId,
       restaurantId: session.restaurantId,
       authUid: session.authUid,
-      onSessionUpdate: ({ isClosed }) => {
+      onSessionUpdate: ({ isClosed, closeReason }) => {
         if (!isMounted) return;
-        if (isClosed) {
-          handleSessionClosed(session.qrPayload, session.sessionId);
+        if (closeReason === 'table_closed' || isClosed) {
+          handleSessionClosed('table_closed', session.qrPayload, session.sessionId);
+          return;
+        }
+        if (closeReason === 'session_closed' || closeReason === 'invoice_closed') {
+          handleSessionClosed(closeReason, session.qrPayload, session.sessionId);
           return;
         }
         void refreshInvoice(session);
@@ -440,7 +494,43 @@ export function LiveCustomerApp({
         settings={liveSettings}
         reason="closed"
         rawParam={rawParam}
-        errorMessage={bootError || 'الطاولة مغلقة حاليًا'}
+        errorMessage={bootError || TABLE_CLOSED_USER_MESSAGE}
+        onRetry={() => void bootstrap()}
+      />
+    );
+  }
+
+  if (bootState === 'session_closed') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="session_closed"
+        rawParam={rawParam}
+        errorMessage={bootError || SESSION_CLOSED_USER_MESSAGE}
+        onRetry={() => void bootstrap()}
+      />
+    );
+  }
+
+  if (bootState === 'invoice_closed') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="invoice_closed"
+        rawParam={rawParam}
+        errorMessage={bootError}
+        onRetry={() => void bootstrap()}
+      />
+    );
+  }
+
+  if (bootState === 'auth_error') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="auth_error"
+        rawParam={rawParam}
+        errorMessage={bootError}
         onRetry={() => void bootstrap()}
       />
     );

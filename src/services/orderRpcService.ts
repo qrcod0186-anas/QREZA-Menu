@@ -262,14 +262,15 @@ export function mapSharedInvoiceResponse(
       ? roundMoney(serverGrand)
       : roundMoney(approvedTotal + pendingTotal);
 
-  const status =
-    readString(invoiceObj, ['status', 'invoice_status', 'session_status']) ||
-    readString(root, ['session_status', 'status']) ||
-    'open';
+  const status = (
+    readString(invoiceObj, ['invoice_status', 'status']) ||
+    readString(root, ['invoice_status', 'status']) ||
+    'open'
+  ).toLowerCase();
 
   const billRequested =
     Boolean(invoiceObj.bill_requested ?? root.bill_requested) ||
-    status.toLowerCase() === 'bill_requested';
+    status === 'bill_requested';
 
   return {
     invoiceId:
