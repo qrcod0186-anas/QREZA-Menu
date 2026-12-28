@@ -11,6 +11,8 @@ export type InvalidTableReason =
   | 'closed'
   | 'session_closed'
   | 'invoice_closed'
+  | 'restore_unconfirmed'
+  | 'identity_changed'
   | 'auth_error'
   | 'loading'
   | 'config_missing'
@@ -77,6 +79,24 @@ export function InvalidTableScreen({
     boxTitle = 'حالة الفاتورة';
     boxText =
       'إغلاق الفاتورة يخص الحساب السابق فقط ولا يعني إغلاق الطاولة إداريًا؛ يلزم مسح QR جديد لبدء جلسة أخرى.';
+  } else if (reason === 'restore_unconfirmed') {
+    iconClass = 'fa-solid fa-hourglass-half';
+    title = 'تعذر تأكيد الجلسة السابقة';
+    description =
+      errorMessage ||
+      'تعذر تأكيد حالة جلستك السابقة من الخادم حاليًا. يمكنك إعادة المحاولة أو مسح رمز QR بالكاميرا.';
+    boxTitle = 'حماية الجلسة';
+    boxText =
+      'حرصًا على دقة الفاتورة، لا يتم إنشاء جلسة جديدة تلقائيًا حتى يؤكد الخادم حالة جلستك السابقة.';
+  } else if (reason === 'identity_changed') {
+    iconClass = 'fa-solid fa-user-shield';
+    title = 'تغيّرت هوية الجلسة على هذا الجهاز';
+    description =
+      errorMessage ||
+      'يوجد أثر جلسة سابقة على هذا الجهاز لهوية مختلفة. امسح رمز QR بالكاميرا للمتابعة بأمان.';
+    boxTitle = 'حماية الجلسة';
+    boxText =
+      'لا يتم تجاوز أثر الجلسة السابقة أو إنشاء جلسة جديدة تلقائيًا عند تغيّر الهوية؛ يرجى مسح رمز QR بالكاميرا.';
   } else if (reason === 'auth_error') {
     iconClass = 'fa-solid fa-shield-halved';
     title = 'تعذر تأمين جلسة الزائر';
@@ -149,7 +169,10 @@ export function InvalidTableScreen({
             className={`w-16 h-16 rounded-2xl border flex items-center justify-center text-2xl mb-4 shadow-[0_0_25px_rgba(212,175,55,0.18)] ${
               reason === 'closed'
                 ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                : reason === 'session_closed' || reason === 'invoice_closed'
+                : reason === 'session_closed' ||
+                    reason === 'invoice_closed' ||
+                    reason === 'restore_unconfirmed' ||
+                    reason === 'identity_changed'
                   ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                   : 'bg-gold/10 border-gold/40 text-gold'
             }`}
@@ -161,7 +184,10 @@ export function InvalidTableScreen({
             className={`text-lg font-bold mb-2 ${
               reason === 'closed'
                 ? 'text-red-300'
-                : reason === 'session_closed' || reason === 'invoice_closed'
+                : reason === 'session_closed' ||
+                    reason === 'invoice_closed' ||
+                    reason === 'restore_unconfirmed' ||
+                    reason === 'identity_changed'
                   ? 'text-amber-300'
                   : 'text-gold-gradient'
             }`}
@@ -183,7 +209,9 @@ export function InvalidTableScreen({
               reason === 'invalid' ||
               reason === 'closed' ||
               reason === 'session_closed' ||
-              reason === 'invoice_closed') && (
+              reason === 'invoice_closed' ||
+              reason === 'restore_unconfirmed' ||
+              reason === 'identity_changed') && (
               <button
                 type="button"
                 onClick={() => setIsScannerOpen(true)}
@@ -199,7 +227,9 @@ export function InvalidTableScreen({
               reason === 'auth_error' ||
               reason === 'closed' ||
               reason === 'session_closed' ||
-              reason === 'invoice_closed') && (
+              reason === 'invoice_closed' ||
+              reason === 'restore_unconfirmed' ||
+              reason === 'identity_changed') && (
               <button
                 type="button"
                 onClick={onRetry}

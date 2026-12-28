@@ -14,9 +14,11 @@ import {
   clearLocalLiveCart,
   clearSessionHint,
   connectTableSession,
+  IDENTITY_CHANGED_USER_MESSAGE,
   INVOICE_CLOSED_USER_MESSAGE,
   loadLocalLiveCart,
   markSessionEnded,
+  RESTORE_UNCONFIRMED_USER_MESSAGE,
   saveLocalLiveCart,
   SESSION_CLOSED_USER_MESSAGE,
   TABLE_CLOSED_USER_MESSAGE,
@@ -139,6 +141,8 @@ export function LiveCustomerApp({
     | 'closed'
     | 'session_closed'
     | 'invoice_closed'
+    | 'restore_unconfirmed'
+    | 'identity_changed'
     | 'auth_error'
     | 'error'
   >(() => {
@@ -357,6 +361,18 @@ export function LiveCustomerApp({
       setBootState('invoice_closed');
       return;
     }
+    if (result.errorKind === 'restore_unconfirmed') {
+      setSession(null);
+      setBootError(result.error || RESTORE_UNCONFIRMED_USER_MESSAGE);
+      setBootState('restore_unconfirmed');
+      return;
+    }
+    if (result.errorKind === 'identity_changed') {
+      setSession(null);
+      setBootError(result.error || IDENTITY_CHANGED_USER_MESSAGE);
+      setBootState('identity_changed');
+      return;
+    }
     if (result.errorKind === 'auth') {
       setSession(null);
       setBootError(result.error || 'تعذر تأمين جلسة الزائر.');
@@ -573,6 +589,32 @@ export function LiveCustomerApp({
         reason="invoice_closed"
         rawParam={rawParam}
         errorMessage={bootError}
+        onRetry={() => void bootstrap()}
+        onScanQrToken={onNavigateToQr}
+      />
+    );
+  }
+
+  if (bootState === 'restore_unconfirmed') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="restore_unconfirmed"
+        rawParam={rawParam}
+        errorMessage={bootError || RESTORE_UNCONFIRMED_USER_MESSAGE}
+        onRetry={() => void bootstrap()}
+        onScanQrToken={onNavigateToQr}
+      />
+    );
+  }
+
+  if (bootState === 'identity_changed') {
+    return (
+      <InvalidTableScreen
+        settings={liveSettings}
+        reason="identity_changed"
+        rawParam={rawParam}
+        errorMessage={bootError || IDENTITY_CHANGED_USER_MESSAGE}
         onRetry={() => void bootstrap()}
         onScanQrToken={onNavigateToQr}
       />

@@ -5,6 +5,7 @@ import { isValidUUID } from '../utils/uuid';
 
 const SESSION_HINT_PREFIX = 'qreza_menu_session_hint_';
 const SESSION_ENDED_PREFIX = 'qreza_menu_session_ended_';
+const QR_TRACE_PREFIX = 'qreza_menu_qr_trace_';
 const LIVE_CART_PREFIX = 'qreza_menu_live_cart_';
 
 export const TABLE_CLOSED_USER_MESSAGE = 'الطاولة مغلقة حاليًا';
@@ -12,6 +13,10 @@ export const SESSION_CLOSED_USER_MESSAGE =
   'انتهت جلسة الطاولة الحالية. امسح رمز QR بالكاميرا لبدء جلسة جديدة.';
 export const INVOICE_CLOSED_USER_MESSAGE =
   'تم إغلاق الفاتورة لهذه الجلسة. امسح رمز QR بالكاميرا للتحقق من الطاولة أو بدء جلسة جديدة.';
+export const RESTORE_UNCONFIRMED_USER_MESSAGE =
+  'تعذر تأكيد حالة جلستك السابقة من الخادم حاليًا. يمكنك إعادة المحاولة أو مسح رمز QR بالكاميرا.';
+export const IDENTITY_CHANGED_USER_MESSAGE =
+  'يوجد أثر جلسة سابقة على هذا الجهاز لهوية مختلفة. امسح رمز QR بالكاميرا للمتابعة بأمان.';
 
 interface SessionHint {
   sessionId: string;
@@ -26,6 +31,18 @@ export interface EndedSessionMarker {
   authUid: string;
   reason: EndedSessionReason;
   endedAt: number;
+}
+
+/**
+ * مؤشر محلي خفيف على مستوى الجهاز ورمز QR فقط لاكتشاف تغيّر هوية authUid
+ * دون تخزين أي معرف جلسة أو بيانات طلبات أو فواتير.
+ */
+export interface DeviceQrTrace {
+  qrPayload: string;
+  lastAuthUid: string;
+  state: 'active' | 'ended';
+  endedReason?: EndedSessionReason;
+  updatedAt: number;
 }
 
 /**
@@ -74,6 +91,8 @@ export type SessionErrorKind =
   | 'table_closed'
   | 'session_closed'
   | 'invoice_closed'
+  | 'restore_unconfirmed'
+  | 'identity_changed'
   | 'auth'
   | 'network'
   | 'rpc_error'
@@ -396,6 +415,67 @@ export function getEndedSessionMarkerKey(qrPayload: string, authUid: string): st
   return `${SESSION_ENDED_PREFIX}${encodeURIComponent(authUid)}::${encodeURIComponent(qrPayload)}`;
 }
 
+export function getDeviceQrTraceKey(qrPayload: string): string {
+  return `${QR_TRACE_PREFIX}${encodeURIComponent(qrPayload)}`;
+}
+
+export function saveDeviceQrTrace(
+  trace: DeviceQrTrace,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): void {
+  if (!storage || !trace.qrPayload || !trace.lastAuthUid) return;
+  try {
+    storage.setItem(getDeviceQrTraceKey(trace.qrPayload), JSON.stringify(trace));
+  } catch {
+    // تجاهل أخطاء مساحة التخزين
+  }
+}
+
+export function loadDeviceQrTrace(
+  qrPayload: string,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): DeviceQrTrace | null {
+  if (!storage || !qrPayload) return null;
+  try {
+    const raw = storage.getItem(getDeviceQrTraceKey(qrPayload));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DeviceQrTrace>;
+    if (
+      parsed.qrPayload === qrPayload &&
+      typeof parsed.lastAuthUid === 'string' &&
+      parsed.lastAuthUid.trim().length > 0 &&
+      (parsed.state === 'active' || parsed.state === 'ended')
+    ) {
+      return {
+        qrPayload: parsed.qrPayload,
+        lastAuthUid: parsed.lastAuthUid,
+        state: parsed.state,
+        endedReason:
+          parsed.endedReason === 'session_closed' ||
+          parsed.endedReason === 'invoice_closed'
+            ? parsed.endedReason
+            : undefined,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearDeviceQrTrace(
+  qrPayload: string,
+  storage: SessionStorageLike | null = getDefaultStorage()
+): void {
+  if (!storage || !qrPayload) return;
+  try {
+    storage.removeItem(getDeviceQrTraceKey(qrPayload));
+  } catch {
+    // تجاهل
+  }
+}
+
 export function markSessionEnded(
   qrPayload: string,
   authUid: string,
@@ -403,17 +483,28 @@ export function markSessionEnded(
   storage: SessionStorageLike | null = getDefaultStorage()
 ): void {
   if (!storage || !qrPayload || !authUid) return;
+  const now = Date.now();
   try {
     const marker: EndedSessionMarker = {
       qrPayload,
       authUid,
       reason,
-      endedAt: Date.now(),
+      endedAt: now,
     };
     storage.setItem(getEndedSessionMarkerKey(qrPayload, authUid), JSON.stringify(marker));
   } catch {
     // تجاهل أخطاء مساحة التخزين دون التأثير على شاشة الإغلاق
   }
+  saveDeviceQrTrace(
+    {
+      qrPayload,
+      lastAuthUid: authUid,
+      state: 'ended',
+      endedReason: reason,
+      updatedAt: now,
+    },
+    storage
+  );
 }
 
 export function loadEndedSessionMarker(
@@ -467,6 +558,15 @@ function saveSessionHint(
   } catch {
     // التخزين المحلي هنا تلميح اختياري فقط وليس مصدر الحقيقة
   }
+  saveDeviceQrTrace(
+    {
+      qrPayload: hint.qrPayload,
+      lastAuthUid: hint.authUid,
+      state: 'active',
+      updatedAt: Date.now(),
+    },
+    storage
+  );
 }
 
 function loadSessionHint(
@@ -645,8 +745,38 @@ export async function connectTableSession(
       };
     }
 
-    // 3ب) محاولة استعادة جلسة سابقة لنفس الهوية والـ QR إن وُجد تلميح محلي
+    // 3ب) فحص أثر الجلسة السابق لهذا الرمز على نفس الجهاز
     const hint = loadSessionHint(qrPayload, storage);
+    const deviceTrace = loadDeviceQrTrace(qrPayload, storage);
+
+    // منع تجاوز أثر جلسة سابقة بمجرد تغيّر هوية Anonymous Auth دون مسح QR فعلي جديد
+    if (hint && hint.authUid !== authUid) {
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: 'identity_changed',
+        error: IDENTITY_CHANGED_USER_MESSAGE,
+        diagnostic: {
+          stage: 'restore',
+          rawMessage: 'Prior session hint belongs to a different authUid',
+        },
+      };
+    }
+
+    if (deviceTrace && deviceTrace.lastAuthUid !== authUid) {
+      return {
+        session: null,
+        isClosed: false,
+        errorKind: 'identity_changed',
+        error: IDENTITY_CHANGED_USER_MESSAGE,
+        diagnostic: {
+          stage: 'restore',
+          rawMessage: 'Prior device QR trace belongs to a different authUid',
+        },
+      };
+    }
+
+    // 3ج) محاولة استعادة جلسة سابقة لنفس الهوية والـ QR إن وُجد تلميح محلي — Fail Closed على أي نتيجة غير مؤكدة
     if (hint && hint.authUid === authUid) {
       try {
         const { data: restoreData, error: restoreError } = await deps.rpc(
@@ -669,58 +799,70 @@ export async function connectTableSession(
           };
         }
 
-        if (restoreData) {
-          const restored = mapRpcSessionResponse(restoreData, authUid, qrPayload);
-          if (!restored) {
-            return {
-              session: null,
-              isClosed: false,
-              errorKind: 'invalid_response',
-              error: 'استجابة الخادم غير مكتملة عند استعادة جلسة الطاولة.',
-              diagnostic: {
-                stage: 'mapping',
-                rawMessage: 'Missing required session identifiers during restore',
-              },
-            };
-          }
-
-          if (isTableAdministrativelyClosed(restored)) {
-            // إغلاق الطاولة إداريًا منفصل عن انتهاء الجلسة
-            clearSessionHint(qrPayload, storage);
-            return {
-              session: null,
-              isClosed: true,
-              errorKind: 'table_closed',
-              error: TABLE_CLOSED_USER_MESSAGE,
-            };
-          }
-
-          if (isSessionStatusClosed(restored)) {
-            // تأكيد من الخادم بانتهاء الجلسة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
-            clearSessionHint(qrPayload, storage);
-            markSessionEnded(qrPayload, authUid, 'session_closed', storage);
-            return {
-              session: null,
-              isClosed: false,
-              errorKind: 'session_closed',
-              error: SESSION_CLOSED_USER_MESSAGE,
-            };
-          }
-
-          if (normalizeStatus(restored.invoiceStatus) === 'closed') {
-            // تأكيد من الخادم بإغلاق الفاتورة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
-            clearSessionHint(qrPayload, storage);
-            markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
-            return {
-              session: null,
-              isClosed: false,
-              errorKind: 'invoice_closed',
-              error: INVOICE_CLOSED_USER_MESSAGE,
-            };
-          }
-
-          return { session: restored, isClosed: false, error: null };
+        if (restoreData === null || restoreData === undefined || !restoreData) {
+          // Fail Closed: لا نستدعي join_or_create ولا نحفظ علامة انتهاء لأن الإغلاق غير مؤكد
+          return {
+            session: null,
+            isClosed: false,
+            errorKind: 'restore_unconfirmed',
+            error: RESTORE_UNCONFIRMED_USER_MESSAGE,
+            diagnostic: {
+              stage: 'restore',
+              rawMessage: 'restore_session_customer_v1 returned empty response without error',
+            },
+          };
         }
+
+        const restored = mapRpcSessionResponse(restoreData, authUid, qrPayload);
+        if (!restored) {
+          return {
+            session: null,
+            isClosed: false,
+            errorKind: 'invalid_response',
+            error: 'استجابة الخادم غير مكتملة عند استعادة جلسة الطاولة.',
+            diagnostic: {
+              stage: 'mapping',
+              rawMessage: 'Missing required session identifiers during restore',
+            },
+          };
+        }
+
+        if (isTableAdministrativelyClosed(restored)) {
+          // إغلاق الطاولة إداريًا منفصل عن انتهاء الجلسة
+          clearSessionHint(qrPayload, storage);
+          return {
+            session: null,
+            isClosed: true,
+            errorKind: 'table_closed',
+            error: TABLE_CLOSED_USER_MESSAGE,
+          };
+        }
+
+        if (isSessionStatusClosed(restored)) {
+          // تأكيد من الخادم بانتهاء الجلسة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
+          clearSessionHint(qrPayload, storage);
+          markSessionEnded(qrPayload, authUid, 'session_closed', storage);
+          return {
+            session: null,
+            isClosed: false,
+            errorKind: 'session_closed',
+            error: SESSION_CLOSED_USER_MESSAGE,
+          };
+        }
+
+        if (normalizeStatus(restored.invoiceStatus) === 'closed') {
+          // تأكيد من الخادم بإغلاق الفاتورة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
+          clearSessionHint(qrPayload, storage);
+          markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
+          return {
+            session: null,
+            isClosed: false,
+            errorKind: 'invoice_closed',
+            error: INVOICE_CLOSED_USER_MESSAGE,
+          };
+        }
+
+        return { session: restored, isClosed: false, error: null };
       } catch (err) {
         // خطأ شبكة غير مؤكد: لا نكتب علامة انتهاء ولا ننشئ جلسة جديدة تلقائيًا
         const diagnostic = createDiagnostic('restore', err);
@@ -735,7 +877,8 @@ export async function connectTableSession(
     }
   }
 
-  // 4) أول زيارة (دون تلميح أو علامة انتهاء) OR مسح QR فعلي جديد بالكاميرا:
+  // 4) أول زيارة مؤكدة (لا يوجد أي أثر جلسة أو انتهاء سابق لهذا الرمز على الجهاز)
+  //    OR مسح QR فعلي جديد بالكاميرا (freshScanSignal داخلي في الذاكرة فقط):
   //    الخادم عبر RPC ينضم للجلسة المفتوحة إن وجدت، أو ينشئ جديدة إذا كانت الطاولة مفتوحة.
   try {
     const { data: joinData, error: joinError } = await deps.rpc(

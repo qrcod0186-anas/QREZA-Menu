@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  clearDeviceQrTrace,
   clearEndedSessionMarker,
   connectTableSession,
   createCameraScanSignal,
+  getDeviceQrTraceKey,
   getEndedSessionMarkerKey,
+  IDENTITY_CHANGED_USER_MESSAGE,
   isExplicitTableClosedError,
   isValidFreshQrScanSignal,
+  loadDeviceQrTrace,
   loadEndedSessionMarker,
   mapRpcSessionResponse,
   markSessionEnded,
+  RESTORE_UNCONFIRMED_USER_MESSAGE,
+  saveDeviceQrTrace,
   TABLE_CLOSED_USER_MESSAGE,
   type ConnectSessionDependencies,
   type FreshQrScanSignal,
@@ -514,7 +520,7 @@ describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلا
     assert.ok(loadEndedSessionMarker('qr_table_5', 'anon-uid-1', storage));
   });
 
-  it('8. عزل علامات الانتهاء بين هويات authUid المختلفة', async () => {
+  it('8. تغيّر authUid على نفس الجهاز مع وجود أثر سابق يُمنع تلقائيًا (identity_changed)، بينما الجهاز المختلف أو المسح الجديد ينجحان', async () => {
     const storage = createMemoryStorage();
     markSessionEnded('qr_table_5', 'uid-user-A', 'session_closed', storage);
 
@@ -523,9 +529,32 @@ describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلا
       getEndedSessionMarkerKey('qr_table_5', 'uid-user-B')
     );
 
-    const userBResult = await connectTableSession('qr_table_5', {
+    // نفس الجهاز مع authUid جديد وبدون مسح QR بالكاميرا -> Fail Closed (identity_changed)
+    const blockedCalls: string[] = [];
+    const blockedSameDevice = await connectTableSession('qr_table_5', {
       deps: makeBaseDeps({
         storage,
+        ensureAuth: async () => ({ authUid: 'uid-user-B' }),
+        rpc: async (fn) => {
+          blockedCalls.push(fn);
+          throw new Error(`Should not call RPC: ${fn}`);
+        },
+      }),
+    });
+
+    assert.equal(blockedSameDevice.session, null);
+    assert.equal(blockedSameDevice.isClosed, false);
+    assert.equal(blockedSameDevice.errorKind, 'identity_changed');
+    assert.equal(blockedSameDevice.error, IDENTITY_CHANGED_USER_MESSAGE);
+    assert.deepEqual(blockedCalls, []);
+    assert.ok(loadEndedSessionMarker('qr_table_5', 'uid-user-A', storage));
+    assert.equal(loadEndedSessionMarker('qr_table_5', 'uid-user-B', storage), null);
+
+    // جهاز مختلف (storage مستقل) ينضم للجلسة المفتوحة بشكل طبيعي
+    const otherDeviceStorage = createMemoryStorage();
+    const otherDeviceResult = await connectTableSession('qr_table_5', {
+      deps: makeBaseDeps({
+        storage: otherDeviceStorage,
         ensureAuth: async () => ({ authUid: 'uid-user-B' }),
         rpc: async () => ({
           data: {
@@ -538,8 +567,30 @@ describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلا
       }),
     });
 
-    assert.equal(userBResult.session?.sessionId, 'sess-for-B');
+    assert.equal(otherDeviceResult.session?.sessionId, 'sess-for-B');
+
+    // مسح QR فعلي بالكاميرا على نفس الجهاز يتجاوز القيد مع إبقاء علامة uid-user-A معزولة
+    const scanSignal = createCameraScanSignal('qr_table_5');
+    const scannedResult = await connectTableSession('qr_table_5', {
+      freshScanSignal: scanSignal,
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-user-B' }),
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'rest-1',
+            table: { id: 't5', number: '5', service_status: 'open' },
+            session: { id: 'sess-for-B-scan', status: 'open' },
+          },
+          error: null,
+        }),
+      }),
+    });
+
+    assert.equal(scannedResult.session?.sessionId, 'sess-for-B-scan');
     assert.ok(loadEndedSessionMarker('qr_table_5', 'uid-user-A', storage));
+    assert.equal(loadDeviceQrTrace('qr_table_5', storage)?.lastAuthUid, 'uid-user-B');
+    assert.equal(loadDeviceQrTrace('qr_table_5', storage)?.state, 'active');
   });
 
   it('9. أخطاء الشبكة والمصادقة والصلاحيات أثناء restore لا تنشئ علامة انتهاء ولا تستدعي join', async () => {
@@ -663,6 +714,208 @@ describe('منع إنشاء جلسة جديدة تلقائيًا بعد إغلا
     assert.equal(result.session, null);
     assert.equal(result.errorKind, 'network');
     assert.ok(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage));
+  });
+
+  it('Fail Closed: restore يُرجع data: null مع error: null -> restore_unconfirmed دون join ودون علامة انتهاء', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_restore_null_5';
+    const hintKey = `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`;
+    storage.setItem(
+      hintKey,
+      JSON.stringify({ sessionId: 'sess-old', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const result = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          if (fn === 'restore_session_customer_v1') {
+            return { data: null, error: null };
+          }
+          throw new Error(`Unexpected RPC call: ${fn}`);
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(result.session, null);
+    assert.equal(result.isClosed, false);
+    assert.equal(result.errorKind, 'restore_unconfirmed');
+    assert.equal(result.error, RESTORE_UNCONFIRMED_USER_MESSAGE);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+    assert.ok(storage.getItem(hintKey));
+  });
+
+  it('Fail Closed: restore يُرجع data: undefined مع error: null -> restore_unconfirmed دون join ودون علامة انتهاء', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_restore_undef_5';
+    const hintKey = `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`;
+    storage.setItem(
+      hintKey,
+      JSON.stringify({ sessionId: 'sess-old', qrPayload, authUid: 'anon-uid-1' })
+    );
+
+    const calls: string[] = [];
+    const result = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        rpc: async (fn) => {
+          calls.push(fn);
+          if (fn === 'restore_session_customer_v1') {
+            return { data: undefined, error: null };
+          }
+          throw new Error(`Unexpected RPC call: ${fn}`);
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['restore_session_customer_v1']);
+    assert.equal(result.session, null);
+    assert.equal(result.isClosed, false);
+    assert.equal(result.errorKind, 'restore_unconfirmed');
+    assert.equal(result.error, RESTORE_UNCONFIRMED_USER_MESSAGE);
+    assert.equal(loadEndedSessionMarker(qrPayload, 'anon-uid-1', storage), null);
+    assert.ok(storage.getItem(hintKey));
+  });
+
+  it('Fail Closed: تغيّر authUid مع وجود session_hint فقط أو deviceTrace فقط يمنع join_or_create_table_session_v1', async () => {
+    // 1) session_hint يعود لهوية قديمة
+    const hintStorage = createMemoryStorage();
+    const qr1 = 'qr_hint_uid_mismatch';
+    hintStorage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qr1)}`,
+      JSON.stringify({ sessionId: 'sess-A', qrPayload: qr1, authUid: 'uid-A' })
+    );
+
+    const hintCalls: string[] = [];
+    const res1 = await connectTableSession(qr1, {
+      deps: makeBaseDeps({
+        storage: hintStorage,
+        ensureAuth: async () => ({ authUid: 'uid-B' }),
+        rpc: async (fn) => {
+          hintCalls.push(fn);
+          throw new Error(`Unexpected RPC call: ${fn}`);
+        },
+      }),
+    });
+
+    assert.deepEqual(hintCalls, []);
+    assert.equal(res1.session, null);
+    assert.equal(res1.errorKind, 'identity_changed');
+    assert.equal(loadEndedSessionMarker(qr1, 'uid-B', hintStorage), null);
+
+    // 2) deviceTrace فقط يعود لهوية قديمة (بدون session_hint أو endedMarker)
+    const traceStorage = createMemoryStorage();
+    const qr2 = 'qr_trace_uid_mismatch';
+    saveDeviceQrTrace(
+      {
+        qrPayload: qr2,
+        lastAuthUid: 'uid-A',
+        state: 'active',
+        updatedAt: Date.now(),
+      },
+      traceStorage
+    );
+
+    const traceCalls: string[] = [];
+    const res2 = await connectTableSession(qr2, {
+      deps: makeBaseDeps({
+        storage: traceStorage,
+        ensureAuth: async () => ({ authUid: 'uid-B' }),
+        rpc: async (fn) => {
+          traceCalls.push(fn);
+          throw new Error(`Unexpected RPC call: ${fn}`);
+        },
+      }),
+    });
+
+    assert.deepEqual(traceCalls, []);
+    assert.equal(res2.session, null);
+    assert.equal(res2.errorKind, 'identity_changed');
+    assert.equal(loadEndedSessionMarker(qr2, 'uid-B', traceStorage), null);
+  });
+
+  it('Fail Closed: Retry لا يتجاوز حالتي restore_unconfirmed أو identity_changed', async () => {
+    // restore_unconfirmed Retry
+    const storage1 = createMemoryStorage();
+    const qr1 = 'qr_retry_unconfirmed';
+    storage1.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qr1)}`,
+      JSON.stringify({ sessionId: 'sess-1', qrPayload: qr1, authUid: 'anon-uid-1' })
+    );
+    const calls1: string[] = [];
+    const rpc1: ConnectSessionDependencies['rpc'] = async (fn) => {
+      calls1.push(fn);
+      if (fn === 'restore_session_customer_v1') {
+        return { data: null, error: null };
+      }
+      throw new Error(`join must NOT be called on Retry: ${fn}`);
+    };
+
+    const first1 = await connectTableSession(qr1, {
+      deps: makeBaseDeps({ storage: storage1, rpc: rpc1 }),
+    });
+    const retry1 = await connectTableSession(qr1, {
+      deps: makeBaseDeps({ storage: storage1, rpc: rpc1 }),
+    });
+
+    assert.equal(first1.errorKind, 'restore_unconfirmed');
+    assert.equal(retry1.errorKind, 'restore_unconfirmed');
+    assert.deepEqual(calls1, ['restore_session_customer_v1', 'restore_session_customer_v1']);
+    assert.equal(loadEndedSessionMarker(qr1, 'anon-uid-1', storage1), null);
+
+    // identity_changed Retry
+    const storage2 = createMemoryStorage();
+    const qr2 = 'qr_retry_identity_changed';
+    markSessionEnded(qr2, 'uid-A', 'session_closed', storage2);
+    const calls2: string[] = [];
+    const rpc2: ConnectSessionDependencies['rpc'] = async (fn) => {
+      calls2.push(fn);
+      throw new Error(`RPC must NOT be called on identity_changed Retry: ${fn}`);
+    };
+
+    const first2 = await connectTableSession(qr2, {
+      deps: makeBaseDeps({
+        storage: storage2,
+        ensureAuth: async () => ({ authUid: 'uid-B' }),
+        rpc: rpc2,
+      }),
+    });
+    const retry2 = await connectTableSession(qr2, {
+      deps: makeBaseDeps({
+        storage: storage2,
+        ensureAuth: async () => ({ authUid: 'uid-B' }),
+        rpc: rpc2,
+      }),
+    });
+
+    assert.equal(first2.errorKind, 'identity_changed');
+    assert.equal(retry2.errorKind, 'identity_changed');
+    assert.deepEqual(calls2, []);
+  });
+
+  it('عزل deviceQrTrace بين رموز QR المختلفة دون تخزين معرف جلسة أو فاتورة', () => {
+    const storage = createMemoryStorage();
+    assert.notEqual(getDeviceQrTraceKey('qr_A'), getDeviceQrTraceKey('qr_B'));
+
+    markSessionEnded('qr_A', 'uid-1', 'invoice_closed', storage);
+    const traceA = loadDeviceQrTrace('qr_A', storage);
+    assert.ok(traceA);
+    assert.equal(traceA.qrPayload, 'qr_A');
+    assert.equal(traceA.lastAuthUid, 'uid-1');
+    assert.equal(traceA.state, 'ended');
+    assert.equal(traceA.endedReason, 'invoice_closed');
+    assert.equal(loadDeviceQrTrace('qr_B', storage), null);
+
+    const rawA = storage.getItem(getDeviceQrTraceKey('qr_A')) ?? '';
+    assert.ok(!rawA.includes('sessionId'));
+    assert.ok(!rawA.includes('invoiceId'));
+    assert.ok(!rawA.includes('orders'));
+
+    clearDeviceQrTrace('qr_A', storage);
+    assert.equal(loadDeviceQrTrace('qr_A', storage), null);
   });
 });
 
