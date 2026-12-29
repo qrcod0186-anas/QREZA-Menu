@@ -1312,6 +1312,62 @@ export async function connectTableSession(
   }
 }
 
+export type ActiveSessionClosureOutcome =
+  | 'session_closed'
+  | 'invoice_closed'
+  | 'table_closed'
+  | 'open'
+  | 'unconfirmed';
+
+/**
+ * فحص قراءة فقط لحالة الجلسة النشطة عبر restore_session_customer_v1 عند الحاجة (مثل اختفاء المنيو فجأة).
+ * لا يستدعي join_or_create_table_session_v1 مطلقًا ولا يصنف أخطاء الشبكة أو الصلاحيات كإغلاق.
+ */
+export async function checkActiveSessionClosure(
+  sessionId: string,
+  qrPayload: string,
+  authUid: string,
+  deps?: Pick<ConnectSessionDependencies, 'rpc'>
+): Promise<ActiveSessionClosureOutcome> {
+  if (!sessionId.trim()) return 'unconfirmed';
+
+  const rpcFn =
+    deps?.rpc ??
+    (async (fn: string, args: Record<string, unknown>) => {
+      const client = getSupabaseClient();
+      const { data, error } = await client.rpc(fn, args);
+      return { data, error };
+    });
+
+  try {
+    const { data, error } = await rpcFn('restore_session_customer_v1', {
+      p_session_id: sessionId,
+    });
+
+    if (error) {
+      if (isExplicitTableClosedError(error)) return 'table_closed';
+      const closedReason = classifyExplicitSessionClosedError(error);
+      return closedReason ?? 'unconfirmed';
+    }
+
+    if (!data) return 'unconfirmed';
+
+    const restored = mapRpcSessionResponse(data, authUid, qrPayload);
+    if (!restored) return 'unconfirmed';
+    if (isTableAdministrativelyClosed(restored)) return 'table_closed';
+    if (isSessionStatusClosed(restored)) return 'session_closed';
+
+    const invStatus = normalizeStatus(restored.invoiceStatus);
+    if (invStatus === 'closed' || invStatus === 'settled' || invStatus === 'paid') {
+      return 'invoice_closed';
+    }
+
+    return 'open';
+  } catch {
+    return 'unconfirmed';
+  }
+}
+
 /**
  * حفظ السلة المؤقتة محلياً فقط قبل الإرسال (مع مفتاح idempotency الثابت لنفس المحاولة).
  * لا يُستخدم localStorage كمصدر للطلبات أو الفواتير.

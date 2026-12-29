@@ -444,9 +444,67 @@ export async function submitOrderBatch(
   };
 }
 
-export async function fetchSharedInvoice(
+const CLOSED_INVOICE_RPC_STATUSES = new Set(['closed', 'settled', 'paid']);
+const CLOSED_SESSION_RPC_STATUSES = new Set(['closed', 'ended', 'expired', 'revoked']);
+const OPEN_INVOICE_RPC_STATUSES = new Set(['open', 'active', 'bill_requested']);
+
+export interface SharedInvoiceCheckResult {
+  invoice: SharedInvoiceData | null;
+  closureReason: 'invoice_closed' | 'session_closed' | 'table_closed' | null;
+  confirmedOpen: boolean;
+}
+
+/**
+ * تصنيف حالة الفاتورة/الجلسة القادمة من get_shared_invoice_v1 دون افتراض أن الاستجابة الفارغة أو null مفتوحة.
+ */
+export function classifySharedInvoiceClosure(rawData: unknown): {
+  closureReason: 'invoice_closed' | 'session_closed' | 'table_closed' | null;
+  confirmedOpen: boolean;
+} {
+  const root = asObject(rawData);
+  if (!root) {
+    return { closureReason: null, confirmedOpen: false };
+  }
+  const invoiceObj = asObject(root.invoice) ?? root;
+  const sessionObj = asObject(root.session);
+
+  const tableServiceStatus = (
+    readString(root, ['table_service_status', 'service_status']) ||
+    readString(invoiceObj, ['table_service_status', 'service_status'])
+  ).toLowerCase();
+  if (tableServiceStatus === 'closed') {
+    return { closureReason: 'table_closed', confirmedOpen: false };
+  }
+
+  const sessionStatus = (
+    readString(root, ['session_status']) ||
+    readString(invoiceObj, ['session_status']) ||
+    (sessionObj ? readString(sessionObj, ['session_status', 'status']) : '')
+  ).toLowerCase();
+  if (CLOSED_SESSION_RPC_STATUSES.has(sessionStatus)) {
+    return { closureReason: 'session_closed', confirmedOpen: false };
+  }
+
+  const explicitInvoiceStatus = (
+    readString(invoiceObj, ['invoice_status', 'status']) ||
+    readString(root, ['invoice_status', 'status'])
+  ).toLowerCase();
+  if (CLOSED_INVOICE_RPC_STATUSES.has(explicitInvoiceStatus)) {
+    return { closureReason: 'invoice_closed', confirmedOpen: false };
+  }
+  if (OPEN_INVOICE_RPC_STATUSES.has(explicitInvoiceStatus)) {
+    return { closureReason: null, confirmedOpen: true };
+  }
+
+  const hasInvoiceId = Boolean(
+    readString(invoiceObj, ['invoice_id', 'id']) || readString(root, ['invoice_id'])
+  );
+  return { closureReason: null, confirmedOpen: hasInvoiceId };
+}
+
+export async function fetchSharedInvoiceResult(
   sessionId: string
-): Promise<SharedInvoiceData> {
+): Promise<SharedInvoiceCheckResult> {
   const client = getSupabaseClient();
   const { data, error } = await client.rpc('get_shared_invoice_v1', {
     p_session_id: sessionId,
@@ -459,7 +517,27 @@ export async function fetchSharedInvoice(
     );
   }
 
-  return mapSharedInvoiceResponse(data, sessionId);
+  const classification = classifySharedInvoiceClosure(data);
+  if (classification.closureReason || !classification.confirmedOpen) {
+    return {
+      invoice: null,
+      closureReason: classification.closureReason,
+      confirmedOpen: false,
+    };
+  }
+
+  return {
+    invoice: mapSharedInvoiceResponse(data, sessionId),
+    closureReason: null,
+    confirmedOpen: true,
+  };
+}
+
+export async function fetchSharedInvoice(
+  sessionId: string
+): Promise<SharedInvoiceData> {
+  const result = await fetchSharedInvoiceResult(sessionId);
+  return result.invoice ?? mapSharedInvoiceResponse(null, sessionId);
 }
 
 export async function requestTableBill(

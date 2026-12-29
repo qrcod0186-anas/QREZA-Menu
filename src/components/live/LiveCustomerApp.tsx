@@ -5,13 +5,14 @@ import {
   callWaiter,
   extractRpcErrorFromUnknown,
   fetchCustomerNotifications,
-  fetchSharedInvoice,
+  fetchSharedInvoiceResult,
   markCustomerNotificationRead,
   requestTableBill,
   submitOrderBatch,
 } from '../../services/orderRpcService';
 import { subscribeToLiveChannels } from '../../services/realtimeService';
 import {
+  checkActiveSessionClosure,
   classifyExplicitSessionClosedError,
   clearLocalLiveCart,
   clearSessionHint,
@@ -31,8 +32,10 @@ import type { RealtimeCloseReason } from '../../services/realtimeService';
 import {
   createForcedExitCoordinator,
   getForcedRedirectReason,
+  processMenuRefreshDecision,
   SESSION_ENDED_REDIRECT_MESSAGE,
   type ForcedExitCoordinator,
+  type ServerClosureCheckOutcome,
 } from '../../utils/sessionExit';
 import type {
   CartItem,
@@ -206,6 +209,7 @@ export function LiveCustomerApp({
   const exitCoordinatorRef = useRef<ForcedExitCoordinator | null>(null);
   const activeSessionRef = useRef<LiveTableSession | null>(null);
   const prevMenuCountRef = useRef<number>(0);
+  const closureVerifyInFlightRef = useRef<boolean>(false);
   const onForceExitToHomeRef = useRef(onForceExitToHome);
 
   useEffect(() => {
@@ -227,6 +231,7 @@ export function LiveCustomerApp({
   const clearLiveSessionUi = useCallback(() => {
     activeSessionRef.current = null;
     prevMenuCountRef.current = 0;
+    closureVerifyInFlightRef.current = false;
     seenRejectedIdsRef.current.clear();
     submittingLockRef.current = false;
     pendingIdempotencyKeyRef.current = null;
@@ -311,80 +316,145 @@ export function LiveCustomerApp({
       activeSessionId?: string,
       activeAuthUid?: string
     ) => {
-      if (activeQrPayload) clearSessionHint(activeQrPayload);
-      if (activeSessionId) clearLocalLiveCart(activeSessionId);
-
-      // حفظ علامة انتهاء محلية عند تأكيد إغلاق الجلسة أو الفاتورة فقط (وليس عند إغلاق الطاولة إداريًا)
+      // 1) حفظ علامة الإغلاق وموعد exitDeadlineAt أولًا قبل أي تنظيف أو تحويل
       if (
         activeQrPayload &&
         activeAuthUid &&
         (reason === 'session_closed' || reason === 'invoice_closed')
       ) {
         const marker = markSessionEnded(activeQrPayload, activeAuthUid, reason);
+        // 2) تفعيل شاشة الإغلاق وبدء العدّ التنازلي فورًا ثم تنظيف Realtime/الواجهة بأمان
         triggerForcedExitToHome(reason, marker?.exitDeadlineAt);
+        try {
+          clearSessionHint(activeQrPayload);
+          if (activeSessionId) clearLocalLiveCart(activeSessionId);
+        } catch {
+          // لا نمنع شاشة الإغلاق إذا فشل تنظيف التخزين المحلي
+        }
         return;
       }
 
+      if (reason === 'invoice_closed' || reason === 'session_closed') {
+        triggerForcedExitToHome(reason);
+        try {
+          if (activeQrPayload) clearSessionHint(activeQrPayload);
+          if (activeSessionId) clearLocalLiveCart(activeSessionId);
+        } catch {
+          // تجاهل
+        }
+        return;
+      }
+
+      try {
+        if (activeQrPayload) clearSessionHint(activeQrPayload);
+        if (activeSessionId) clearLocalLiveCart(activeSessionId);
+      } catch {
+        // تجاهل
+      }
       cleanupRealtimeSubscriptions();
       clearLiveSessionUi();
-
-      if (reason === 'table_closed') {
-        setBootError(TABLE_CLOSED_USER_MESSAGE);
-        setBootState('closed');
-      } else if (reason === 'invoice_closed') {
-        triggerForcedExitToHome('invoice_closed');
-      } else {
-        triggerForcedExitToHome('session_closed');
-      }
+      setBootError(TABLE_CLOSED_USER_MESSAGE);
+      setBootState('closed');
     },
     [cleanupRealtimeSubscriptions, clearLiveSessionUi, triggerForcedExitToHome]
   );
 
   const handleRpcErrorIfClosed = useCallback(
-    (rpcError: unknown, activeSession: LiveTableSession | null): boolean => {
-      if (!activeSession || !rpcError || typeof rpcError !== 'object') return false;
+    (rpcError: unknown, activeSession: LiveTableSession | null): EndedSessionReason | null => {
+      if (!activeSession || !rpcError || typeof rpcError !== 'object') return null;
       const closedReason = classifyExplicitSessionClosedError(
         rpcError as Parameters<typeof classifyExplicitSessionClosedError>[0]
       );
-      if (!closedReason) return false;
+      if (!closedReason) return null;
       handleSessionClosed(
         closedReason,
         activeSession.qrPayload,
         activeSession.sessionId,
         activeSession.authUid
       );
-      return true;
+      return closedReason;
     },
     [handleSessionClosed]
   );
 
   const refreshInvoice = useCallback(
-    async (activeSession: LiveTableSession) => {
+    async (
+      activeSession: LiveTableSession,
+      options?: { silent?: boolean }
+    ): Promise<ServerClosureCheckOutcome> => {
       try {
-        const nextInvoice = await fetchSharedInvoice(activeSession.sessionId);
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-        if (nextInvoice.status.toLowerCase() === 'closed') {
+        const result = await fetchSharedInvoiceResult(activeSession.sessionId);
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) {
+          return 'unconfirmed';
+        }
+        if (result.closureReason) {
           handleSessionClosed(
-            'invoice_closed',
+            result.closureReason,
             activeSession.qrPayload,
             activeSession.sessionId,
             activeSession.authUid
           );
-          return;
+          return result.closureReason;
         }
-        setInvoice(nextInvoice);
+        if (result.invoice && result.confirmedOpen) {
+          setInvoice(result.invoice);
+          return 'open';
+        }
+        return 'unconfirmed';
       } catch (err) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-        if (handleRpcErrorIfClosed(extractRpcErrorFromUnknown(err), activeSession)) {
-          return;
+        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) {
+          return 'unconfirmed';
         }
-        showToast(
-          err instanceof Error ? err.message : 'تعذر تحديث الفاتورة المشتركة.',
-          'fa-triangle-exclamation'
+        const closedReason = handleRpcErrorIfClosed(
+          extractRpcErrorFromUnknown(err),
+          activeSession
         );
+        if (closedReason) {
+          return closedReason;
+        }
+        if (!options?.silent) {
+          showToast(
+            err instanceof Error ? err.message : 'تعذر تحديث الفاتورة المشتركة.',
+            'fa-triangle-exclamation'
+          );
+        }
+        return 'unconfirmed';
       }
     },
     [handleRpcErrorIfClosed, handleSessionClosed, showToast]
+  );
+
+  const verifyServerClosureOnEmptyMenu = useCallback(
+    async (activeSession: LiveTableSession): Promise<ServerClosureCheckOutcome> => {
+      const invoiceOutcome = await refreshInvoice(activeSession, { silent: true });
+      if (
+        invoiceOutcome === 'invoice_closed' ||
+        invoiceOutcome === 'session_closed' ||
+        invoiceOutcome === 'table_closed'
+      ) {
+        return invoiceOutcome;
+      }
+
+      // فحص حالة الجلسة عبر restore_session_customer_v1 (قراءة فقط دون join_or_create)
+      const sessionOutcome = await checkActiveSessionClosure(
+        activeSession.sessionId,
+        activeSession.qrPayload,
+        activeSession.authUid
+      );
+      if (
+        sessionOutcome === 'invoice_closed' ||
+        sessionOutcome === 'session_closed' ||
+        sessionOutcome === 'table_closed'
+      ) {
+        return sessionOutcome;
+      }
+
+      if (invoiceOutcome === 'open' && sessionOutcome === 'open') {
+        return 'open';
+      }
+      return 'unconfirmed';
+    },
+    [refreshInvoice]
   );
 
   const refreshMenu = useCallback(
@@ -393,21 +463,39 @@ export function LiveCustomerApp({
         setMenuLoading(true);
         const menu = await fetchLiveMenu(restaurantId);
         if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-        const previousCount = prevMenuCountRef.current;
-        prevMenuCountRef.current = menu.categories.length;
-        // لا نمسح السلة أبداً عند تحديث المنيو
-        setCategories(menu.categories);
-        setItems(menu.items);
-        setModifierGroups(menu.modifierGroups);
-        // إذا اختفى المنيو فجأة (مثل سحب العضوية بـ RLS بعد إغلاق الكاشير)،
-        // نتحقق من حالة الفاتورة/الجلسة من الخادم دون افتراض أن فراغ المنيو وحده يعني الإغلاق.
-        if (
-          previousCount > 0 &&
-          menu.categories.length === 0 &&
-          activeSessionRef.current
-        ) {
-          void refreshInvoice(activeSessionRef.current);
-        }
+        const activeSession = activeSessionRef.current;
+
+        await processMenuRefreshDecision({
+          previousCategoryCount: prevMenuCountRef.current,
+          nextMenu: menu,
+          hasActiveSession: Boolean(activeSession),
+          isVerificationInFlight: closureVerifyInFlightRef.current,
+          isExitTriggered: () =>
+            !isMountedRef.current || Boolean(exitCoordinatorRef.current?.hasTriggered()),
+          setVerificationInFlight: (inFlight) => {
+            closureVerifyInFlightRef.current = inFlight;
+          },
+          verifyServerClosure: async () => {
+            if (!activeSession) return 'unconfirmed';
+            return verifyServerClosureOnEmptyMenu(activeSession);
+          },
+          onApplyMenu: (nextMenu) => {
+            prevMenuCountRef.current = nextMenu.categories.length;
+            // لا نمسح السلة أبداً عند تحديث المنيو
+            setCategories(nextMenu.categories);
+            setItems(nextMenu.items);
+            setModifierGroups(nextMenu.modifierGroups);
+          },
+          onConfirmClose: (reason) => {
+            if (!activeSession) return;
+            handleSessionClosed(
+              reason,
+              activeSession.qrPayload,
+              activeSession.sessionId,
+              activeSession.authUid
+            );
+          },
+        });
       } catch (err) {
         if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
         showToast(
@@ -420,7 +508,7 @@ export function LiveCustomerApp({
         }
       }
     },
-    [refreshInvoice, showToast]
+    [handleSessionClosed, showToast, verifyServerClosureOnEmptyMenu]
   );
 
   const refreshNotifications = useCallback(

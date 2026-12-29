@@ -37,29 +37,55 @@ const EXPLICIT_SESSION_CLOSED_EVENTS = new Set([
   'session_closed',
   'session.closed',
   'table_session_closed',
+  'session_ended',
+  'session.ended',
 ]);
 
 const EXPLICIT_INVOICE_CLOSED_EVENTS = new Set([
   'invoice_closed',
   'invoice.closed',
+  'invoice_settled',
+  'invoice.settled',
+  'invoice_paid',
+  'invoice.paid',
 ]);
+
+const CLOSED_SESSION_STATUSES = new Set(['closed', 'ended', 'expired', 'revoked']);
+const CLOSED_INVOICE_STATUSES = new Set(['closed', 'settled', 'paid']);
 
 /**
  * تمييز سبب إغلاق Realtime بشكل صريح دون الاعتماد على وجود كلمة "close" في اسم الحدث.
- * يُرجع null لأي حدث تحديث عادي أو غير صريح.
+ * يُرجع null لأي حدث تحديث عادي أو انقطاع اتصال أو حالة غير صريحة.
  */
 export function classifyRealtimeSessionEvent(raw: unknown): RealtimeCloseReason | null {
   const obj = asRecord(raw);
   if (!obj) return null;
 
-  const event = normalizeStr(obj.event);
+  const topEvent = normalizeStr(obj.event);
+  if (topEvent === 'system') return null;
+
   const nested = asRecord(obj.payload) ?? obj;
-  const record = asRecord(nested.new) ?? asRecord(nested.record);
+  const eventCandidates = [
+    topEvent,
+    normalizeStr(nested.event),
+    normalizeStr(nested.type),
+    normalizeStr(nested.action),
+    normalizeStr(nested.event_type),
+  ].filter(Boolean);
+
+  const record =
+    asRecord(nested.new) ??
+    asRecord(nested.record) ??
+    asRecord(nested.data);
   const tableObj = asRecord(nested.table) ?? asRecord(record?.table);
   const sessionObj = asRecord(nested.session) ?? asRecord(record?.session);
   const invoiceObj = asRecord(nested.invoice) ?? asRecord(record?.invoice);
 
-  const entity = normalizeStr(nested.entity) || normalizeStr(nested.resource);
+  const entity =
+    normalizeStr(nested.entity) ||
+    normalizeStr(nested.resource) ||
+    normalizeStr(nested.table_name) ||
+    (typeof nested.table === 'string' ? normalizeStr(nested.table) : '');
 
   const tableServiceStatus =
     normalizeStr(nested.table_service_status) ||
@@ -70,9 +96,10 @@ export function classifyRealtimeSessionEvent(raw: unknown): RealtimeCloseReason 
     normalizeStr(record?.table_service_status);
 
   if (
-    EXPLICIT_TABLE_CLOSED_EVENTS.has(event) ||
+    eventCandidates.some((ev) => EXPLICIT_TABLE_CLOSED_EVENTS.has(ev)) ||
     tableServiceStatus === 'closed' ||
-    (entity === 'table' && normalizeStr(nested.status) === 'closed')
+    ((entity === 'table' || entity === 'restaurant_tables') &&
+      normalizeStr(nested.status) === 'closed')
   ) {
     return 'table_closed';
   }
@@ -84,9 +111,10 @@ export function classifyRealtimeSessionEvent(raw: unknown): RealtimeCloseReason 
     normalizeStr(record?.session_status);
 
   if (
-    EXPLICIT_SESSION_CLOSED_EVENTS.has(event) ||
-    sessionStatus === 'closed' ||
-    (entity === 'session' && normalizeStr(nested.status) === 'closed')
+    eventCandidates.some((ev) => EXPLICIT_SESSION_CLOSED_EVENTS.has(ev)) ||
+    CLOSED_SESSION_STATUSES.has(sessionStatus) ||
+    ((entity === 'session' || entity === 'table_session' || entity === 'table_sessions') &&
+      CLOSED_SESSION_STATUSES.has(normalizeStr(nested.status) || normalizeStr(record?.status)))
   ) {
     return 'session_closed';
   }
@@ -98,9 +126,10 @@ export function classifyRealtimeSessionEvent(raw: unknown): RealtimeCloseReason 
     normalizeStr(record?.invoice_status);
 
   if (
-    EXPLICIT_INVOICE_CLOSED_EVENTS.has(event) ||
-    invoiceStatus === 'closed' ||
-    (entity === 'invoice' && normalizeStr(nested.status) === 'closed')
+    eventCandidates.some((ev) => EXPLICIT_INVOICE_CLOSED_EVENTS.has(ev)) ||
+    CLOSED_INVOICE_STATUSES.has(invoiceStatus) ||
+    ((entity === 'invoice' || entity === 'invoices') &&
+      CLOSED_INVOICE_STATUSES.has(normalizeStr(nested.status) || normalizeStr(record?.status)))
   ) {
     return 'invoice_closed';
   }
