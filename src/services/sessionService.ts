@@ -26,11 +26,14 @@ interface SessionHint {
 
 export type EndedSessionReason = 'session_closed' | 'invoice_closed';
 
+export const SESSION_EXIT_COUNTDOWN_MS = 3000;
+
 export interface EndedSessionMarker {
   qrPayload: string;
   authUid: string;
   reason: EndedSessionReason;
   endedAt: number;
+  exitDeadlineAt?: number;
 }
 
 /**
@@ -43,6 +46,7 @@ export interface DeviceQrTrace {
   state: 'active' | 'ended';
   endedReason?: EndedSessionReason;
   updatedAt: number;
+  exitDeadlineAt?: number;
 }
 
 /**
@@ -112,6 +116,7 @@ export interface ConnectSessionResult {
   isClosed: boolean;
   errorKind?: SessionErrorKind;
   diagnostic?: SessionDiagnosticInfo;
+  exitDeadlineAt?: number;
 }
 
 export interface RpcErrorLike {
@@ -135,6 +140,7 @@ export interface ConnectSessionDependencies {
     args: Record<string, unknown>
   ) => Promise<{ data: unknown; error: RpcErrorLike | null }>;
   storage?: SessionStorageLike;
+  now?: () => number;
 }
 
 const EXPLICIT_TABLE_CLOSED_CODES = new Set([
@@ -608,6 +614,11 @@ export function loadDeviceQrTrace(
             ? parsed.endedReason
             : undefined,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+        exitDeadlineAt:
+          typeof parsed.exitDeadlineAt === 'number' &&
+          Number.isFinite(parsed.exitDeadlineAt)
+            ? parsed.exitDeadlineAt
+            : undefined,
       };
     }
     return null;
@@ -632,17 +643,92 @@ export function markSessionEnded(
   qrPayload: string,
   authUid: string,
   reason: EndedSessionReason,
-  storage: SessionStorageLike | null = getDefaultStorage()
-): void {
-  if (!storage || !qrPayload || !authUid) return;
-  const now = Date.now();
-  try {
-    const marker: EndedSessionMarker = {
-      qrPayload,
-      authUid,
-      reason,
-      endedAt: now,
+  storage: SessionStorageLike | null = getDefaultStorage(),
+  options?: { now?: number; exitDeadlineAt?: number }
+): EndedSessionMarker | null {
+  if (!storage || !qrPayload || !authUid) return null;
+
+  // لا نعيد ضبط موعد الخروج النهائي (exitDeadlineAt) إذا كان محفوظًا بالفعل لنفس الإغلاق
+  const existingMarker = loadEndedSessionMarker(qrPayload, authUid, storage);
+  if (existingMarker) {
+    const preservedDeadline =
+      typeof existingMarker.exitDeadlineAt === 'number' &&
+      Number.isFinite(existingMarker.exitDeadlineAt)
+        ? existingMarker.exitDeadlineAt
+        : existingMarker.endedAt;
+    const preservedMarker: EndedSessionMarker = {
+      ...existingMarker,
+      exitDeadlineAt: preservedDeadline,
     };
+    if (existingMarker.exitDeadlineAt === undefined) {
+      try {
+        storage.setItem(
+          getEndedSessionMarkerKey(qrPayload, authUid),
+          JSON.stringify(preservedMarker)
+        );
+      } catch {
+        // تجاهل أخطاء مساحة التخزين
+      }
+    }
+    const existingTrace = loadDeviceQrTrace(qrPayload, storage);
+    if (
+      !existingTrace ||
+      existingTrace.state !== 'ended' ||
+      existingTrace.lastAuthUid !== authUid ||
+      existingTrace.exitDeadlineAt !== preservedDeadline
+    ) {
+      saveDeviceQrTrace(
+        {
+          qrPayload,
+          lastAuthUid: authUid,
+          state: 'ended',
+          endedReason: existingMarker.reason,
+          updatedAt: existingMarker.endedAt,
+          exitDeadlineAt: preservedDeadline,
+        },
+        storage
+      );
+    }
+    return preservedMarker;
+  }
+
+  const now =
+    typeof options?.now === 'number' && Number.isFinite(options.now)
+      ? options.now
+      : Date.now();
+  const existingTrace = loadDeviceQrTrace(qrPayload, storage);
+  const existingTraceDeadline =
+    existingTrace &&
+    existingTrace.state === 'ended' &&
+    existingTrace.lastAuthUid === authUid &&
+    typeof existingTrace.exitDeadlineAt === 'number' &&
+    Number.isFinite(existingTrace.exitDeadlineAt)
+      ? existingTrace.exitDeadlineAt
+      : undefined;
+
+  const exitDeadlineAt =
+    existingTraceDeadline !== undefined
+      ? existingTraceDeadline
+      : typeof options?.exitDeadlineAt === 'number' &&
+          Number.isFinite(options.exitDeadlineAt)
+        ? options.exitDeadlineAt
+        : now + SESSION_EXIT_COUNTDOWN_MS;
+
+  const marker: EndedSessionMarker = {
+    qrPayload,
+    authUid,
+    reason,
+    endedAt:
+      existingTrace &&
+      existingTrace.state === 'ended' &&
+      existingTrace.lastAuthUid === authUid &&
+      existingTrace.updatedAt > 0
+        ? existingTrace.updatedAt
+        : now,
+    exitDeadlineAt,
+  };
+
+  try {
     storage.setItem(getEndedSessionMarkerKey(qrPayload, authUid), JSON.stringify(marker));
   } catch {
     // تجاهل أخطاء مساحة التخزين دون التأثير على شاشة الإغلاق
@@ -653,10 +739,12 @@ export function markSessionEnded(
       lastAuthUid: authUid,
       state: 'ended',
       endedReason: reason,
-      updatedAt: now,
+      updatedAt: marker.endedAt,
+      exitDeadlineAt,
     },
     storage
   );
+  return marker;
 }
 
 export function loadEndedSessionMarker(
@@ -679,6 +767,11 @@ export function loadEndedSessionMarker(
         authUid: parsed.authUid,
         reason: parsed.reason,
         endedAt: typeof parsed.endedAt === 'number' ? parsed.endedAt : 0,
+        exitDeadlineAt:
+          typeof parsed.exitDeadlineAt === 'number' &&
+          Number.isFinite(parsed.exitDeadlineAt)
+            ? parsed.exitDeadlineAt
+            : undefined,
       };
     }
     return null;
@@ -853,6 +946,7 @@ export async function connectTableSession(
 ): Promise<ConnectSessionResult> {
   const deps = options?.deps ?? getDefaultDependencies();
   const storage = deps.storage ?? getDefaultStorage();
+  const nowFn = deps.now ?? (() => Date.now());
   const isFreshQrScan = isValidFreshQrScanSignal(options?.freshScanSignal, qrPayload);
 
   // 1) المصادقة المجهولة — أي خطأ هنا لا يُعد إغلاقًا للطاولة ولا يكتب علامة انتهاء
@@ -894,6 +988,7 @@ export async function connectTableSession(
         isClosed: false,
         errorKind: endedMarker.reason,
         error: endedReasonToMessage(endedMarker.reason),
+        exitDeadlineAt: endedMarker.exitDeadlineAt ?? endedMarker.endedAt,
       };
     }
 
@@ -937,6 +1032,7 @@ export async function connectTableSession(
         isClosed: false,
         errorKind: reason,
         error: endedReasonToMessage(reason),
+        exitDeadlineAt: deviceTrace.exitDeadlineAt ?? 0,
         diagnostic: {
           stage: 'restore',
           rawMessage: 'Prior device QR trace indicates ended session',
@@ -969,12 +1065,15 @@ export async function connectTableSession(
           const explicitClosedReason = classifyExplicitSessionClosedError(restoreError);
           if (explicitClosedReason) {
             clearSessionHint(qrPayload, storage);
-            markSessionEnded(qrPayload, authUid, explicitClosedReason, storage);
+            const marker = markSessionEnded(qrPayload, authUid, explicitClosedReason, storage, {
+              now: nowFn(),
+            });
             return {
               session: null,
               isClosed: false,
               errorKind: explicitClosedReason,
               error: endedReasonToMessage(explicitClosedReason),
+              exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
               diagnostic,
             };
           }
@@ -1031,24 +1130,30 @@ export async function connectTableSession(
         if (isSessionStatusClosed(restored)) {
           // تأكيد من الخادم بانتهاء الجلسة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
           clearSessionHint(qrPayload, storage);
-          markSessionEnded(qrPayload, authUid, 'session_closed', storage);
+          const marker = markSessionEnded(qrPayload, authUid, 'session_closed', storage, {
+            now: nowFn(),
+          });
           return {
             session: null,
             isClosed: false,
             errorKind: 'session_closed',
             error: SESSION_CLOSED_USER_MESSAGE,
+            exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
           };
         }
 
         if (normalizeStatus(restored.invoiceStatus) === 'closed') {
           // تأكيد من الخادم بإغلاق الفاتورة: نحفظ علامة الانتهاء ونمنع join_or_create تلقائيًا
           clearSessionHint(qrPayload, storage);
-          markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
+          const marker = markSessionEnded(qrPayload, authUid, 'invoice_closed', storage, {
+            now: nowFn(),
+          });
           return {
             session: null,
             isClosed: false,
             errorKind: 'invoice_closed',
             error: INVOICE_CLOSED_USER_MESSAGE,
+            exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
           };
         }
 
@@ -1108,12 +1213,15 @@ export async function connectTableSession(
       const explicitClosedReason = classifyExplicitSessionClosedError(joinError);
       if (explicitClosedReason) {
         clearSessionHint(qrPayload, storage);
-        markSessionEnded(qrPayload, authUid, explicitClosedReason, storage);
+        const marker = markSessionEnded(qrPayload, authUid, explicitClosedReason, storage, {
+          now: nowFn(),
+        });
         return {
           session: null,
           isClosed: false,
           errorKind: explicitClosedReason,
           error: endedReasonToMessage(explicitClosedReason),
+          exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
           diagnostic,
         };
       }
@@ -1150,23 +1258,29 @@ export async function connectTableSession(
 
     if (isSessionStatusClosed(session)) {
       clearSessionHint(qrPayload, storage);
-      markSessionEnded(qrPayload, authUid, 'session_closed', storage);
+      const marker = markSessionEnded(qrPayload, authUid, 'session_closed', storage, {
+        now: nowFn(),
+      });
       return {
         session: null,
         isClosed: false,
         errorKind: 'session_closed',
         error: SESSION_CLOSED_USER_MESSAGE,
+        exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
       };
     }
 
     if (normalizeStatus(session.invoiceStatus) === 'closed') {
       clearSessionHint(qrPayload, storage);
-      markSessionEnded(qrPayload, authUid, 'invoice_closed', storage);
+      const marker = markSessionEnded(qrPayload, authUid, 'invoice_closed', storage, {
+        now: nowFn(),
+      });
       return {
         session: null,
         isClosed: false,
         errorKind: 'invoice_closed',
         error: INVOICE_CLOSED_USER_MESSAGE,
+        exitDeadlineAt: marker?.exitDeadlineAt ?? nowFn() + SESSION_EXIT_COUNTDOWN_MS,
       };
     }
 

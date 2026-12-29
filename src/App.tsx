@@ -194,7 +194,7 @@ export default function App() {
     return <PreviewCustomerApp tableResolution={resolution} />;
   }
 
-  // على الصفحة الرئيسية "/" أو عند غياب/عدم صلاحية رمز QR:
+  // على الصفحة الرئيسية "/" أو "/q/" أو عند غياب/عدم صلاحية رمز QR:
   // لا يتم تركيب LiveCustomerApp إطلاقًا — تُعرض شاشة البداية الفعلية فقط مع زر «مسح QR بالكاميرا»
   // دون زر «طلب النادل» أو المنيو أو السلة أو الفاتورة أو أي طلبات RPC.
   if (!resolution.qrPayload || resolution.reason) {

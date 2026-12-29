@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { InvalidTableScreen } from '../src/components/InvalidTableScreen.tsx';
+import { SessionClosingOverlay } from '../src/components/live/SessionClosingOverlay.tsx';
 import {
   classifyExplicitSessionClosedError,
   clearDeviceQrTrace,
@@ -21,6 +22,7 @@ import {
   markSessionEnded,
   RESTORE_UNCONFIRMED_USER_MESSAGE,
   saveDeviceQrTrace,
+  SESSION_EXIT_COUNTDOWN_MS,
   TABLE_CLOSED_USER_MESSAGE,
   type ConnectSessionDependencies,
   type FreshQrScanSignal,
@@ -34,8 +36,11 @@ import {
 } from '../src/services/orderRpcService.ts';
 import {
   createForcedExitCoordinator,
+  getExitCountdownSnapshot,
   getForcedRedirectReason,
+  getSessionClosingSubtitle,
   QREZA_HOME_PATH,
+  SESSION_CLOSING_TITLE,
   SESSION_ENDED_REDIRECT_MESSAGE,
 } from '../src/utils/sessionExit.ts';
 import { resolveQrFromLocation } from '../src/utils/tableResolver.ts';
@@ -1243,7 +1248,8 @@ describe('التحويل الإجباري للرئيسية وتصنيف P0001 ا
     assert.deepEqual(calls, []);
     assert.equal(getForcedRedirectReason(afterRefresh.errorKind), 'session_closed');
 
-    // 1ب) التحقق من أن '/' هي الصفحة الرئيسية الفعلية
+    // 1ب) التحقق من أن '/q/' هي وجهة العودة الفعلية وتُظهر شاشة البداية
+    assert.equal(QREZA_HOME_PATH, '/q/');
     const homeRes = resolveQrFromLocation(QREZA_HOME_PATH, '');
     assert.equal(homeRes.mode, 'live');
     assert.equal(homeRes.qrPayload, null);
@@ -1431,28 +1437,60 @@ describe('التحويل الإجباري للرئيسية وتصنيف P0001 ا
     assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'active');
   });
 
-  it('7-8. منسق التحويل الإجباري يلغي اشتراكات Realtime ويفرغ الواجهة قبل التحويل، ويمنع التحويل المتكرر', () => {
+  it('7-8. منسق التحويل الإجباري يلغي اشتراكات Realtime ويفرغ الواجهة فورًا، يعدّ 3→2→1 ثم يحول مرة واحدة فقط', () => {
     const events: string[] = [];
+    let currentTime = 10_000;
+    let activeCb: (() => void) | null = null;
+    let intervalCount = 0;
+    const fireTick = () => {
+      if (activeCb) activeCb();
+    };
+
     const coordinator = createForcedExitCoordinator({
       cleanupRealtime: () => events.push('cleanupRealtime'),
       clearUiState: () => events.push('clearUiState'),
+      onCountdownTick: (reason, secondsLeft) => {
+        events.push(`tick:${reason}:${secondsLeft}`);
+      },
       navigateHome: (reason, message) => {
         events.push(`navigateHome:${reason}`);
         assert.equal(message, SESSION_ENDED_REDIRECT_MESSAGE);
+      },
+      now: () => currentTime,
+      setInterval: (cb) => {
+        intervalCount += 1;
+        activeCb = cb;
+        return intervalCount;
+      },
+      clearInterval: () => {
+        activeCb = null;
       },
     });
 
     assert.equal(coordinator.hasTriggered(), false);
     assert.equal(coordinator.trigger('session_closed'), true);
     assert.equal(coordinator.hasTriggered(), true);
+    assert.equal(intervalCount, 1);
 
-    // استدعاءات إضافية متزامنة (مثل Realtime + refreshInvoice + bootstrap) لا تكرر التحويل
+    // استدعاءات إضافية متزامنة (مثل Realtime + refreshInvoice + bootstrap) لا تشغّل مؤقتًا ثانيًا ولا تكرر التحويل
     assert.equal(coordinator.trigger('invoice_closed'), false);
     assert.equal(coordinator.trigger('session_closed'), false);
+    assert.equal(intervalCount, 1);
 
+    currentTime = 11_000;
+    fireTick();
+    currentTime = 12_000;
+    fireTick();
+    currentTime = 13_000;
+    fireTick();
+
+    assert.equal(activeCb, null);
     assert.deepEqual(events, [
       'cleanupRealtime',
       'clearUiState',
+      'tick:session_closed:3',
+      'tick:session_closed:2',
+      'tick:session_closed:1',
       'navigateHome:session_closed',
     ]);
   });
@@ -1616,4 +1654,359 @@ describe('الخروج الكامل إلى شاشة البداية "/" ومنع 
     assert.ok(closedCheckMatches.length >= 6);
   });
 });
+
+describe('نظام الخروج التلقائي بعد 3 ثوانٍ مع exitDeadlineAt المطلق والتحويل إلى /q/', () => {
+  function createFakeTimerHarness(startTime: number) {
+    let now = startTime;
+    let nextId = 1;
+    const intervals = new Map<number, () => void>();
+    return {
+      getNow: () => now,
+      advanceBy: (ms: number) => {
+        now += ms;
+        for (const cb of [...intervals.values()]) {
+          cb();
+        }
+      },
+      setInterval: (cb: () => void) => {
+        const id = nextId++;
+        intervals.set(id, cb);
+        return id;
+      },
+      clearInterval: (id: unknown) => {
+        intervals.delete(id as number);
+      },
+      activeIntervalCount: () => intervals.size,
+      totalStarted: () => nextId - 1,
+    };
+  }
+
+  it('1. إغلاق الجلسة يبدأ مؤقتًا واحدًا مدته 3 ثوانٍ ويحفظ exitDeadlineAt', () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_000_000_000;
+    const marker = markSessionEnded('qr_timer_1', 'uid-1', 'session_closed', storage, {
+      now: t0,
+    });
+    assert.equal(marker?.endedAt, t0);
+    assert.equal(marker?.exitDeadlineAt, t0 + SESSION_EXIT_COUNTDOWN_MS);
+    assert.equal(
+      loadDeviceQrTrace('qr_timer_1', storage)?.exitDeadlineAt,
+      t0 + SESSION_EXIT_COUNTDOWN_MS
+    );
+
+    const timer = createFakeTimerHarness(t0);
+    const ticks: number[] = [];
+    let navigated = 0;
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: (_r, sec) => ticks.push(sec),
+      navigateHome: () => {
+        navigated += 1;
+      },
+      now: timer.getNow,
+      setInterval: timer.setInterval,
+      clearInterval: timer.clearInterval,
+    });
+
+    coordinator.trigger('session_closed', undefined, marker?.exitDeadlineAt);
+    assert.equal(timer.totalStarted(), 1);
+    assert.equal(timer.activeIntervalCount(), 1);
+    assert.deepEqual(ticks, [3]);
+    assert.equal(navigated, 0);
+
+    timer.advanceBy(1000);
+    assert.deepEqual(ticks, [3, 2]);
+    assert.equal(navigated, 0);
+
+    timer.advanceBy(1000);
+    assert.deepEqual(ticks, [3, 2, 1]);
+    assert.equal(navigated, 0);
+
+    timer.advanceBy(1000);
+    assert.equal(navigated, 1);
+    assert.equal(timer.activeIntervalCount(), 0);
+  });
+
+  it('2. تحديث الصفحة بعد ثانية واحدة لا يعيد ضبط المؤقت إلى 3 ثوانٍ بل يكمل المدة المتبقية فقط', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_refresh_mid_countdown';
+    const t0 = 1_700_000_010_000;
+
+    // أول تأكيد إغلاق عند t0
+    const initialMarker = markSessionEnded(
+      qrPayload,
+      'uid-refresh',
+      'session_closed',
+      storage,
+      { now: t0 }
+    );
+    const originalDeadline = initialMarker!.exitDeadlineAt!;
+    assert.equal(originalDeadline, t0 + 3000);
+
+    // بعد ثانية واحدة يحدّث العميل الصفحة
+    const t1 = t0 + 1000;
+    const calls: string[] = [];
+    const refreshed = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-refresh' }),
+        now: () => t1,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return { data: null, error: null };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, []);
+    assert.equal(refreshed.errorKind, 'session_closed');
+    assert.equal(refreshed.exitDeadlineAt, originalDeadline);
+
+    // حتى لو أُعيد استدعاء markSessionEnded لنفس الإغلاق لا يتغير exitDeadlineAt
+    const secondCall = markSessionEnded(
+      qrPayload,
+      'uid-refresh',
+      'invoice_closed',
+      storage,
+      { now: t1 + 500 }
+    );
+    assert.equal(secondCall?.exitDeadlineAt, originalDeadline);
+
+    const timer = createFakeTimerHarness(t1);
+    const ticks: number[] = [];
+    let navigated = 0;
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: (_r, sec) => ticks.push(sec),
+      navigateHome: () => {
+        navigated += 1;
+      },
+      now: timer.getNow,
+      setInterval: timer.setInterval,
+      clearInterval: timer.clearInterval,
+    });
+
+    coordinator.trigger('session_closed', undefined, refreshed.exitDeadlineAt);
+    assert.deepEqual(ticks, [2]);
+    timer.advanceBy(1000);
+    assert.deepEqual(ticks, [2, 1]);
+    assert.equal(navigated, 0);
+    timer.advanceBy(1000);
+    assert.equal(navigated, 1);
+  });
+
+  it('3. تحديث الصفحة بعد انتهاء المهلة يحوّل فورًا دون أي انتظار أو مؤقت', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_expired_refresh';
+    const t0 = 1_700_000_020_000;
+    markSessionEnded(qrPayload, 'uid-exp', 'invoice_closed', storage, { now: t0 });
+
+    const tExpired = t0 + 4500;
+    const refreshed = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-exp' }),
+        now: () => tExpired,
+        rpc: async () => {
+          throw new Error('Must NOT call RPC after session ended');
+        },
+      }),
+    });
+
+    assert.equal(refreshed.errorKind, 'invoice_closed');
+    assert.equal(refreshed.exitDeadlineAt, t0 + 3000);
+    assert.equal(getExitCountdownSnapshot(refreshed.exitDeadlineAt!, tExpired).isExpired, true);
+
+    const timer = createFakeTimerHarness(tExpired);
+    const events: string[] = [];
+    const coordinator = createForcedExitCoordinator({
+      cleanupRealtime: () => events.push('cleanupRealtime'),
+      clearUiState: () => events.push('clearUiState'),
+      onCountdownTick: () => events.push('tick'),
+      navigateHome: (reason) => events.push(`navigate:${reason}`),
+      now: timer.getNow,
+      setInterval: timer.setInterval,
+      clearInterval: timer.clearInterval,
+    });
+
+    coordinator.trigger('invoice_closed', undefined, refreshed.exitDeadlineAt);
+    assert.equal(timer.totalStarted(), 0);
+    assert.deepEqual(events, [
+      'cleanupRealtime',
+      'clearUiState',
+      'navigate:invoice_closed',
+    ]);
+  });
+
+  it('4. فتح الرابط القديم بعد إغلاق الجلسة لا ينشئ جلسة جديدة ويحوّل إلى /q/', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_old_link';
+    const t0 = 1_700_000_030_000;
+    markSessionEnded(qrPayload, 'uid-old', 'session_closed', storage, { now: t0 });
+
+    const rpcCalls: string[] = [];
+    const res = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-old' }),
+        now: () => t0 + 60_000,
+        rpc: async (fn) => {
+          rpcCalls.push(fn);
+          return { data: null, error: null };
+        },
+      }),
+    });
+
+    assert.deepEqual(rpcCalls, []);
+    assert.equal(res.session, null);
+    assert.equal(res.errorKind, 'session_closed');
+    assert.equal(QREZA_HOME_PATH, '/q/');
+    const home = resolveQrFromLocation(QREZA_HOME_PATH, '');
+    assert.equal(home.qrPayload, null);
+    assert.equal(home.reason, 'missing');
+  });
+
+  it('5. انقطاع Realtime لا يُصنَّف كإغلاق ولا يبدأ مؤقت خروج', () => {
+    assert.equal(classifyRealtimeSessionEvent({ event: 'DISCONNECT' }), null);
+    assert.equal(classifyRealtimeSessionEvent({ event: 'CHANNEL_ERROR' }), null);
+    assert.equal(classifyRealtimeSessionEvent({ status: 'TIMED_OUT' }), null);
+    assert.equal(classifyRealtimeSessionEvent({ event: 'system', payload: { status: 'closed' } }), null);
+    assert.equal(classifyRealtimeSessionEvent(null), null);
+  });
+
+  it('6. خطأ P0001 عام غير صريح لا يُصنَّف كإغلاق ولا يبدأ مؤقت خروج', () => {
+    const generic = { code: 'P0001', message: 'unexpected server error' };
+    assert.equal(classifyExplicitSessionClosedError(generic), null);
+    assert.equal(getForcedRedirectReason('rpc_error'), null);
+    assert.equal(getForcedRedirectReason('network'), null);
+    assert.equal(getForcedRedirectReason('auth'), null);
+    assert.equal(getForcedRedirectReason('table_closed'), null);
+  });
+
+  it('7. تأكيد الإغلاق الصريح من الخادم (restore/join/Realtime) يعيد exitDeadlineAt ويبدأ الخروج', async () => {
+    // أ) عبر Realtime
+    assert.equal(
+      classifyRealtimeSessionEvent({
+        event: 'session_closed',
+        payload: { session_status: 'closed' },
+      }),
+      'session_closed'
+    );
+    assert.equal(
+      classifyRealtimeSessionEvent({
+        event: 'invoice_closed',
+        payload: { invoice_status: 'closed' },
+      }),
+      'invoice_closed'
+    );
+
+    // ب) عبر restore_session_customer_v1 مع P0001 صريح
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_explicit_close';
+    const t0 = 1_700_000_040_000;
+    storage.setItem(
+      `qreza_menu_session_hint_${encodeURIComponent(qrPayload)}`,
+      JSON.stringify({ sessionId: 'sess-1', qrPayload, authUid: 'uid-x' })
+    );
+
+    const res = await connectTableSession(qrPayload, {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-x' }),
+        now: () => t0,
+        rpc: async () => ({
+          data: null,
+          error: { code: 'P0001', message: 'session membership revoked' },
+        }),
+      }),
+    });
+
+    assert.equal(res.errorKind, 'session_closed');
+    assert.equal(res.exitDeadlineAt, t0 + 3000);
+    assert.equal(getForcedRedirectReason(res.errorKind), 'session_closed');
+  });
+
+  it('8. مسح QR فعلي جديد بالكاميرا يسمح بمحاولة فتح جلسة جديدة ويمسح الأثر فقط عند تأكيد الخادم', async () => {
+    const storage = createMemoryStorage();
+    const qrPayload = 'qr_fresh_scan_after_countdown';
+    markSessionEnded(qrPayload, 'uid-scan', 'session_closed', storage, {
+      now: 1_700_000_050_000,
+    });
+
+    const scanSignal = createCameraScanSignal(qrPayload);
+    const calls: string[] = [];
+    const opened = await connectTableSession(qrPayload, {
+      freshScanSignal: scanSignal,
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-scan' }),
+        now: () => 1_700_000_060_000,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return {
+            data: {
+              restaurant_id: 'rest-1',
+              table: { id: 't5', number: '5', service_status: 'open' },
+              session: { id: 'sess-fresh-open', status: 'open' },
+            },
+            error: null,
+          };
+        },
+      }),
+    });
+
+    assert.deepEqual(calls, ['join_or_create_table_session_v1']);
+    assert.equal(opened.session?.sessionId, 'sess-fresh-open');
+    assert.equal(loadEndedSessionMarker(qrPayload, 'uid-scan', storage), null);
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.state, 'active');
+    assert.equal(loadDeviceQrTrace(qrPayload, storage)?.exitDeadlineAt, undefined);
+  });
+
+  it('9. إشارات الإغلاق المتكررة لا تنشئ عدة مؤقتات ولا تغير exitDeadlineAt المحفوظ', () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_000_070_000;
+    const m1 = markSessionEnded('qr_dup', 'uid-dup', 'session_closed', storage, { now: t0 });
+    const m2 = markSessionEnded('qr_dup', 'uid-dup', 'invoice_closed', storage, { now: t0 + 1500 });
+    assert.equal(m1?.exitDeadlineAt, t0 + 3000);
+    assert.equal(m2?.exitDeadlineAt, t0 + 3000);
+
+    const timer = createFakeTimerHarness(t0);
+    let navCalls = 0;
+    const coordinator = createForcedExitCoordinator({
+      navigateHome: () => {
+        navCalls += 1;
+      },
+      now: timer.getNow,
+      setInterval: timer.setInterval,
+      clearInterval: timer.clearInterval,
+    });
+
+    assert.equal(coordinator.trigger('session_closed', undefined, m1?.exitDeadlineAt), true);
+    assert.equal(coordinator.trigger('invoice_closed', undefined, t0 + 9000), false);
+    assert.equal(coordinator.trigger('session_closed', undefined, t0 + 12000), false);
+    assert.equal(timer.totalStarted(), 1);
+    timer.advanceBy(3000);
+    assert.equal(navCalls, 1);
+  });
+
+  it('10. واجهة المطعم لا تظهر أثناء شاشة العدّ التنازلي وتُعرض الرسالة والعدّ الصحيحان (3 → 2 → 1)', () => {
+    for (const sec of [3, 2, 1] as const) {
+      const html = renderToStaticMarkup(
+        createElement(SessionClosingOverlay, { secondsLeft: sec })
+      );
+      assert.ok(html.includes(SESSION_CLOSING_TITLE));
+      assert.ok(html.includes(getSessionClosingSubtitle(sec)));
+      assert.ok(html.includes(`>${sec}<`));
+      assert.ok(!html.includes('طلب النادل'));
+      assert.ok(!html.includes('طلب الفاتورة'));
+      assert.ok(!html.includes('إعادة المحاولة'));
+    }
+
+    const liveSrc = readFileSync('src/components/live/LiveCustomerApp.tsx', 'utf8');
+    assert.ok(liveSrc.includes('if (closingState)'));
+    assert.ok(liveSrc.includes('<SessionClosingOverlay secondsLeft={closingState.secondsLeft} />'));
+    assert.ok(liveSrc.includes('exitCoordinatorRef.current?.cancel();'));
+    const realtimeSrc = readFileSync('src/services/realtimeService.ts', 'utf8');
+    assert.ok(!realtimeSrc.includes('DISCONNECT'));
+  });
+});
+
 

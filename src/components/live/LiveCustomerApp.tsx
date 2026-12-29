@@ -71,6 +71,7 @@ import { WaiterModal } from '../modals/WaiterModal';
 import { LiveBillModal } from './LiveBillModal';
 import { LiveOrderStatusModal } from './LiveOrderStatusModal';
 import { LiveTableActionBar } from './LiveTableActionBar';
+import { SessionClosingOverlay } from './SessionClosingOverlay';
 
 interface LiveCustomerAppProps {
   qrPayload: string | null;
@@ -162,6 +163,11 @@ export function LiveCustomerApp({
     return 'loading';
   });
   const [bootError, setBootError] = useState<string | null>(null);
+  const [closingState, setClosingState] = useState<{
+    reason: EndedSessionReason;
+    deadlineAt: number;
+    secondsLeft: 1 | 2 | 3;
+  } | null>(null);
   const [session, setSession] = useState<LiveTableSession | null>(null);
 
   const [categories, setCategories] = useState<MenuCategory[]>([]);
@@ -246,22 +252,32 @@ export function LiveCustomerApp({
   }, []);
 
   const triggerForcedExitToHome = useCallback(
-    (reason: EndedSessionReason) => {
+    (reason: EndedSessionReason, exitDeadlineAt?: number) => {
       if (!exitCoordinatorRef.current) {
         exitCoordinatorRef.current = createForcedExitCoordinator({
           cleanupRealtime: cleanupRealtimeSubscriptions,
           clearUiState: clearLiveSessionUi,
+          onCountdownTick: (exitReason, secondsLeft, deadlineAt) => {
+            if (!isMountedRef.current) return;
+            setClosingState({ reason: exitReason, deadlineAt, secondsLeft });
+          },
           navigateHome: (exitReason, message) => {
+            if (!isMountedRef.current) return;
             if (onForceExitToHomeRef.current) {
               onForceExitToHomeRef.current(exitReason, message);
               return;
             }
+            setClosingState(null);
             setBootError(message);
             setBootState(exitReason);
           },
         });
       }
-      exitCoordinatorRef.current.trigger(reason, SESSION_ENDED_REDIRECT_MESSAGE);
+      exitCoordinatorRef.current.trigger(
+        reason,
+        SESSION_ENDED_REDIRECT_MESSAGE,
+        exitDeadlineAt
+      );
     },
     [cleanupRealtimeSubscriptions, clearLiveSessionUi]
   );
@@ -280,6 +296,7 @@ export function LiveCustomerApp({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      exitCoordinatorRef.current?.cancel();
       cleanupRealtimeSubscriptions();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -303,8 +320,8 @@ export function LiveCustomerApp({
         activeAuthUid &&
         (reason === 'session_closed' || reason === 'invoice_closed')
       ) {
-        markSessionEnded(activeQrPayload, activeAuthUid, reason);
-        triggerForcedExitToHome(reason);
+        const marker = markSessionEnded(activeQrPayload, activeAuthUid, reason);
+        triggerForcedExitToHome(reason, marker?.exitDeadlineAt);
         return;
       }
 
@@ -477,7 +494,7 @@ export function LiveCustomerApp({
 
     const forcedRedirectReason = getForcedRedirectReason(result.errorKind);
     if (forcedRedirectReason) {
-      triggerForcedExitToHome(forcedRedirectReason);
+      triggerForcedExitToHome(forcedRedirectReason, result.exitDeadlineAt);
       return;
     }
 
@@ -659,6 +676,15 @@ export function LiveCustomerApp({
         rawParam={rawParam}
         onScanQrToken={onNavigateToQr}
       />
+    );
+  }
+
+  // فور بدء مسار الخروج الإجباري، تُزال جميع عناصر واجهة المطعم نهائيًا ولا يظهر إلا مؤقت الخروج
+  if (closingState) {
+    return (
+      <div className="min-h-screen w-full bg-obsidian flex items-center justify-center">
+        <SessionClosingOverlay secondsLeft={closingState.secondsLeft} />
+      </div>
     );
   }
 
