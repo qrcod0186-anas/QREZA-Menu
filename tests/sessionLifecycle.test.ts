@@ -16,6 +16,7 @@ import {
   getEndedSessionMarkerKey,
   IDENTITY_CHANGED_USER_MESSAGE,
   isExplicitTableClosedError,
+  isSessionStatusClosed,
   isValidFreshQrScanSignal,
   loadDeviceQrTrace,
   loadEndedSessionMarker,
@@ -33,6 +34,7 @@ import { classifyRealtimeSessionEvent } from '../src/services/realtimeService.ts
 import {
   classifySharedInvoiceClosure,
   extractRpcErrorFromUnknown,
+  fetchSharedInvoice,
   mapSharedInvoiceResponse,
   RpcCallError,
 } from '../src/services/orderRpcService.ts';
@@ -2409,6 +2411,182 @@ describe('إصلاح اختفاء المنيو وظهور شاشة الإغلا�
     assert.ok(!overlayHtml.includes('طلب النادل'));
   });
 });
+
+describe('مراجعة ثغرات التحقق قبل النشر — عدم اختلاق حالة open وتوحيد حالات إغلاق الجلسة', () => {
+  it('1. وجود invoice_id دون status صريح لا يؤكد أن الفاتورة مفتوحة', () => {
+    assert.deepEqual(classifySharedInvoiceClosure({ invoice_id: 'inv-only-id' }), {
+      closureReason: null,
+      confirmedOpen: false,
+    });
+    assert.deepEqual(classifySharedInvoiceClosure({ invoice: { id: 'inv-nested' } }), {
+      closureReason: null,
+      confirmedOpen: false,
+    });
+    assert.deepEqual(
+      classifySharedInvoiceClosure({ invoice_id: 'inv-ok', status: 'open' }),
+      { closureReason: null, confirmedOpen: true }
+    );
+    assert.deepEqual(
+      classifySharedInvoiceClosure({ invoice_id: 'inv-ok', status: 'active' }),
+      { closureReason: null, confirmedOpen: true }
+    );
+    assert.deepEqual(
+      classifySharedInvoiceClosure({ invoice_id: 'inv-ok', status: 'bill_requested' }),
+      { closureReason: null, confirmedOpen: true }
+    );
+  });
+
+  it('2. استجابة فاتورة null أو فارغة أو ناقصة تظل غير مؤكدة', () => {
+    for (const payload of [null, undefined, {}, { items: [] }, { invoice: {} }]) {
+      assert.deepEqual(classifySharedInvoiceClosure(payload), {
+        closureReason: null,
+        confirmedOpen: false,
+      });
+    }
+  });
+
+  it('3. fetchSharedInvoice ترجع null عند نتيجة غير مؤكدة ولا تختلق فاتورة بحالة open', async () => {
+    for (const payload of [null, {}, { invoice_id: 'inv-no-status' }, { invoice: { status: 'closed' } }]) {
+      const result = await fetchSharedInvoice('sess-1', async () => ({
+        data: payload,
+        error: null,
+      }));
+      assert.equal(result, null);
+    }
+
+    const openResult = await fetchSharedInvoice('sess-1', async () => ({
+      data: { invoice_id: 'inv-open', status: 'open', approved_total: 50, pending_total: 0 },
+      error: null,
+    }));
+    assert.equal(openResult?.invoiceId, 'inv-open');
+    assert.equal(openResult?.status, 'open');
+  });
+
+  it('4. توحيد حالات إغلاق الجلسة الأربع: closed / ended / expired / revoked', async () => {
+    for (const status of ['closed', 'ended', 'expired', 'revoked']) {
+      assert.equal(isSessionStatusClosed({ sessionStatus: status }), true);
+      assert.equal(isSessionStatusClosed({ sessionStatus: status.toUpperCase() }), true);
+
+      const outcome = await checkActiveSessionClosure('sess-1', 'qr_1', 'uid-1', {
+        rpc: async () => ({
+          data: {
+            restaurant_id: 'r1',
+            table: { id: 't1', number: '1', service_status: 'open' },
+            session: { id: 'sess-1', status },
+          },
+          error: null,
+        }),
+      });
+      assert.equal(outcome, 'session_closed');
+    }
+
+    assert.equal(isSessionStatusClosed({ sessionStatus: 'open' }), false);
+    assert.equal(isSessionStatusClosed({ sessionStatus: undefined }), false);
+  });
+
+  it('5. استجابة restore تحتوي session دون status تُرجع unconfirmed ولا تختلق open', async () => {
+    const mapped = mapRpcSessionResponse(
+      {
+        restaurant_id: 'r1',
+        table: { id: 't1', number: '1', service_status: 'open' },
+        session: { id: 'sess-no-status' },
+      },
+      'uid-1',
+      'qr_1'
+    );
+    assert.equal(mapped?.sessionStatus, undefined);
+    assert.equal(mapped?.status, '');
+
+    const outcome = await checkActiveSessionClosure('sess-no-status', 'qr_1', 'uid-1', {
+      rpc: async () => ({
+        data: {
+          restaurant_id: 'r1',
+          table: { id: 't1', number: '1', service_status: 'open' },
+          session: { id: 'sess-no-status' },
+        },
+        error: null,
+      }),
+    });
+    assert.equal(outcome, 'unconfirmed');
+  });
+
+  it('6. استجابة restore تحتوي حالة open صريحة تُرجع open', async () => {
+    const outcome = await checkActiveSessionClosure('sess-open', 'qr_1', 'uid-1', {
+      rpc: async () => ({
+        data: {
+          restaurant_id: 'r1',
+          table: { id: 't1', number: '1', service_status: 'open' },
+          session: { id: 'sess-open', status: 'open' },
+        },
+        error: null,
+      }),
+    });
+    assert.equal(outcome, 'open');
+  });
+
+  it('7. أخطاء الشبكة والصلاحيات وP0001 العام لا تُصنَّف كإغلاق ولا تمسح حالة الجلسة', async () => {
+    assert.equal(
+      await checkActiveSessionClosure('sess-1', 'qr_1', 'uid-1', {
+        rpc: async () => {
+          throw new Error('network error');
+        },
+      }),
+      'unconfirmed'
+    );
+    assert.equal(
+      await checkActiveSessionClosure('sess-1', 'qr_1', 'uid-1', {
+        rpc: async () => ({
+          data: null,
+          error: { code: '42501', message: 'permission denied' },
+        }),
+      }),
+      'unconfirmed'
+    );
+    assert.equal(
+      await checkActiveSessionClosure('sess-1', 'qr_1', 'uid-1', {
+        rpc: async () => ({
+          data: null,
+          error: { code: 'P0001', message: 'unknown rpc error' },
+        }),
+      }),
+      'unconfirmed'
+    );
+  });
+
+  it('8-9. شاشة العدّ التنازلي تظهر قبل التنظيف ولا يُشغَّل join_or_create_table_session_v1 تلقائيًا بعد الإغلاق', async () => {
+    const events: string[] = [];
+    let now = 1_700_400_000_000;
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: (_r, sec) => events.push(`overlay:${sec}`),
+      cleanupRealtime: () => events.push('cleanupRealtime'),
+      clearUiState: () => events.push('clearUiState'),
+      navigateHome: () => events.push('navigateHome'),
+      now: () => now,
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+    });
+    coordinator.trigger('session_closed', undefined, now + 3000);
+    assert.deepEqual(events, ['overlay:3', 'cleanupRealtime', 'clearUiState']);
+
+    const storage = createMemoryStorage();
+    markSessionEnded('qr_blocked_after_close', 'uid-b', 'session_closed', storage, { now });
+    const calls: string[] = [];
+    const refreshed = await connectTableSession('qr_blocked_after_close', {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-b' }),
+        now: () => now + 500,
+        rpc: async (fn) => {
+          calls.push(fn);
+          return { data: null, error: null };
+        },
+      }),
+    });
+    assert.deepEqual(calls, []);
+    assert.equal(refreshed.errorKind, 'session_closed');
+  });
+});
+
 
 
 

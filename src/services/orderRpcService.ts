@@ -496,23 +496,33 @@ export function classifySharedInvoiceClosure(rawData: unknown): {
     return { closureReason: null, confirmedOpen: true };
   }
 
-  const hasInvoiceId = Boolean(
-    readString(invoiceObj, ['invoice_id', 'id']) || readString(root, ['invoice_id'])
-  );
-  return { closureReason: null, confirmedOpen: hasInvoiceId };
+  // وجود invoice_id وحده دون حالة صريحة لا يكفي لتأكيد أن الفاتورة مفتوحة
+  return { closureReason: null, confirmedOpen: false };
 }
 
+type RpcCaller = (
+  fn: string,
+  args: Record<string, unknown>
+) => Promise<{ data: unknown; error: RpcErrorMetadata | null }>;
+
 export async function fetchSharedInvoiceResult(
-  sessionId: string
+  sessionId: string,
+  rpcOverride?: RpcCaller
 ): Promise<SharedInvoiceCheckResult> {
-  const client = getSupabaseClient();
-  const { data, error } = await client.rpc('get_shared_invoice_v1', {
+  const rpcFn: RpcCaller =
+    rpcOverride ??
+    (async (fn, args) => {
+      const client = getSupabaseClient();
+      const { data, error } = await client.rpc(fn, args);
+      return { data, error };
+    });
+  const { data, error } = await rpcFn('get_shared_invoice_v1', {
     p_session_id: sessionId,
   });
 
   if (error) {
     throw new RpcCallError(
-      error.message || 'تعذر جلب الفاتورة المشتركة من الخادم.',
+      String(error.message || 'تعذر جلب الفاتورة المشتركة من الخادم.'),
       toRpcErrorMetadata(error)
     );
   }
@@ -533,11 +543,16 @@ export async function fetchSharedInvoiceResult(
   };
 }
 
+/**
+ * جلب بيانات الفاتورة المشتركة عند وجود تأكيد صريح لحالة مفتوحة فقط.
+ * يُرجع null عند أي استجابة فارغة أو ناقصة أو غير مؤكدة دون اختلاق حالة open.
+ */
 export async function fetchSharedInvoice(
-  sessionId: string
-): Promise<SharedInvoiceData> {
-  const result = await fetchSharedInvoiceResult(sessionId);
-  return result.invoice ?? mapSharedInvoiceResponse(null, sessionId);
+  sessionId: string,
+  rpcOverride?: RpcCaller
+): Promise<SharedInvoiceData | null> {
+  const result = await fetchSharedInvoiceResult(sessionId, rpcOverride);
+  return result.confirmedOpen ? result.invoice : null;
 }
 
 export async function requestTableBill(

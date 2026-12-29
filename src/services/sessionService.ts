@@ -432,10 +432,13 @@ export function isTableAdministrativelyClosed(
   return normalizeStatus(session?.tableServiceStatus) === 'closed';
 }
 
+const CLOSED_SESSION_STATUSES = new Set(['closed', 'ended', 'expired', 'revoked']);
+const EXPLICIT_OPEN_SESSION_STATUSES = new Set(['open', 'active', 'bill_requested']);
+
 export function isSessionStatusClosed(
   session: Pick<LiveTableSession, 'sessionStatus'> | null | undefined
 ): boolean {
-  return normalizeStatus(session?.sessionStatus) === 'closed';
+  return CLOSED_SESSION_STATUSES.has(normalizeStatus(session?.sessionStatus));
 }
 
 export function mapRpcSessionResponse(
@@ -498,7 +501,7 @@ export function mapRpcSessionResponse(
     readNormalizedStatus(sessionObj, ['session_status', 'status']) ||
     readNormalizedStatus(row, ['session_status']) ||
     (!sessionObj ? readNormalizedStatus(row, ['status']) : '') ||
-    'open';
+    undefined;
 
   const invoiceStatus =
     readNormalizedStatus(invoiceObj, ['invoice_status', 'status']) ||
@@ -540,7 +543,7 @@ export function mapRpcSessionResponse(
     qrPayload,
     tableName,
     tableNumber,
-    status: sessionStatus,
+    status: sessionStatus ?? '',
     tableServiceStatus,
     sessionStatus,
     invoiceStatus,
@@ -1360,6 +1363,11 @@ export async function checkActiveSessionClosure(
     const invStatus = normalizeStatus(restored.invoiceStatus);
     if (invStatus === 'closed' || invStatus === 'settled' || invStatus === 'paid') {
       return 'invoice_closed';
+    }
+
+    const sessionStatus = normalizeStatus(restored.sessionStatus);
+    if (!sessionStatus || !EXPLICIT_OPEN_SESSION_STATUSES.has(sessionStatus)) {
+      return 'unconfirmed';
     }
 
     return 'open';
