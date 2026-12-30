@@ -49,6 +49,17 @@ import {
   SESSION_ENDED_REDIRECT_MESSAGE,
 } from '../src/utils/sessionExit.ts';
 import { resolveQrFromLocation } from '../src/utils/tableResolver.ts';
+import {
+  createLifecycleMonitor,
+  createSessionEpochController,
+  fetchCustomerSessionLifecycle,
+  LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
+  LIFECYCLE_POLL_INTERVAL_MS,
+  LIFECYCLE_VERIFYING_USER_MESSAGE,
+  parseCustomerSessionLifecycleResponse,
+  type CustomerSessionLifecycleResult,
+  type LifecycleCheckReason,
+} from '../src/services/sessionLifecycleService.ts';
 
 function createMemoryStorage(): SessionStorageLike & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -2584,6 +2595,568 @@ describe('مراجعة ثغرات التحقق قبل النشر — عدم اخ
     });
     assert.deepEqual(calls, []);
     assert.equal(refreshed.errorKind, 'session_closed');
+  });
+});
+
+describe('دورة حياة جلسة العميل الجديدة عبر get_customer_session_lifecycle_v1 وsession epoch', () => {
+  it('1. جلسة مفتوحة وفاتورة مفتوحة وعضوية نشطة تُرجع open', async () => {
+    const called: Array<{ fn: string; args: Record<string, unknown> }> = [];
+    const result = await fetchCustomerSessionLifecycle('sess-open-1', async (fn, args) => {
+      called.push({ fn, args });
+      return {
+        data: {
+          lifecycle_status: 'open',
+          session_status: 'open',
+          invoice_status: 'open',
+          membership_status: 'active',
+          table_service_status: 'open',
+        },
+        error: null,
+      };
+    });
+
+    assert.deepEqual(called, [
+      { fn: 'get_customer_session_lifecycle_v1', args: { p_session_id: 'sess-open-1' } },
+    ]);
+    assert.equal(result.status, 'open');
+    assert.equal(result.lifecycleStatus, 'open');
+    assert.equal(result.sessionStatus, 'open');
+    assert.equal(result.invoiceStatus, 'open');
+    assert.equal(result.membershipStatus, 'active');
+    assert.equal(result.tableServiceStatus, 'open');
+  });
+
+  it('2. جلسة مغلقة وعضوية revoked تُرجع session_closed', async () => {
+    const result = await fetchCustomerSessionLifecycle('sess-closed-1', async () => ({
+      data: {
+        lifecycle_status: 'session_closed',
+        session_status: 'closed',
+        invoice_status: 'closed',
+        membership_status: 'revoked',
+        table_service_status: 'open',
+      },
+      error: null,
+    }));
+
+    assert.equal(result.status, 'session_closed');
+    assert.equal(result.lifecycleStatus, 'session_closed');
+    assert.equal(result.membershipStatus, 'revoked');
+  });
+
+  it('3. فاتورة مغلقة وعضوية revoked تُرجع invoice_closed', async () => {
+    const result = await fetchCustomerSessionLifecycle('sess-inv-closed-1', async () => ({
+      data: {
+        lifecycle_status: 'invoice_closed',
+        session_status: 'open',
+        invoice_status: 'paid',
+        membership_status: 'revoked',
+        table_service_status: 'open',
+      },
+      error: null,
+    }));
+
+    assert.equal(result.status, 'invoice_closed');
+    assert.equal(result.lifecycleStatus, 'invoice_closed');
+    assert.equal(result.membershipStatus, 'revoked');
+  });
+
+  it('4. طاولة مغلقة إداريًا بينما الجلسة مفتوحة تُرجع table_closed ولا تُصنَّف كإغلاق جلسة', async () => {
+    const result = await fetchCustomerSessionLifecycle('sess-table-closed-1', async () => ({
+      data: {
+        lifecycle_status: 'open',
+        session_status: 'open',
+        invoice_status: 'open',
+        membership_status: 'active',
+        table_service_status: 'closed',
+      },
+      error: null,
+    }));
+
+    assert.equal(result.status, 'table_closed');
+    assert.equal(result.lifecycleStatus, 'open');
+    assert.equal(result.tableServiceStatus, 'closed');
+  });
+
+  it('5. غياب RPC أو 401/403/500 أو استجابة ناقصة أو invoice_missing لا تُصنَّف كإغلاق', async () => {
+    const pgrst202 = await fetchCustomerSessionLifecycle('sess-err', async () => ({
+      data: null,
+      error: { code: 'PGRST202', message: 'Could not find the function' },
+    }));
+    assert.equal(pgrst202.status, 'unconfirmed');
+    assert.equal(pgrst202.errorCode, 'PGRST202');
+
+    const err401 = await fetchCustomerSessionLifecycle('sess-err', async () => ({
+      data: null,
+      error: { status: 401, message: 'Unauthorized' },
+    }));
+    assert.equal(err401.status, 'unconfirmed');
+    assert.equal(err401.errorCode, '401');
+
+    const err403 = await fetchCustomerSessionLifecycle('sess-err', async () => ({
+      data: null,
+      error: { status: 403, message: 'Forbidden' },
+    }));
+    assert.equal(err403.status, 'unconfirmed');
+    assert.equal(err403.errorCode, '403');
+
+    const serverErr = await fetchCustomerSessionLifecycle('sess-err', async () => {
+      throw new Error('500 Internal Server Error');
+    });
+    assert.equal(serverErr.status, 'unconfirmed');
+
+    const invoiceMissing = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'invoice_missing',
+      session_status: 'open',
+    });
+    assert.equal(invoiceMissing.status, 'invoice_missing');
+    assert.notEqual(invoiceMissing.status, 'open');
+    assert.notEqual(invoiceMissing.status, 'session_closed');
+    assert.notEqual(invoiceMissing.status, 'invoice_closed');
+
+    assert.equal(parseCustomerSessionLifecycleResponse(null).status, 'unconfirmed');
+    assert.equal(parseCustomerSessionLifecycleResponse({}).status, 'unconfirmed');
+    assert.equal(
+      parseCustomerSessionLifecycleResponse({ lifecycle_status: 'mystery' }).status,
+      'unconfirmed'
+    );
+    assert.equal(
+      (await fetchCustomerSessionLifecycle('   ', async () => ({ data: { lifecycle_status: 'open' }, error: null }))).status,
+      'unconfirmed'
+    );
+  });
+
+  it('6. انقطاع الشبكة ثم عودتها عبر online يعيد التحقق ويكتشف الحالة الفعلية', async () => {
+    const epoch = createSessionEpochController();
+    epoch.beginSession('sess-net-1');
+    const results: Array<{ status: string; reason: LifecycleCheckReason }> = [];
+    let offline = true;
+
+    const monitor = createLifecycleMonitor({
+      epoch,
+      fetchLifecycle: async () =>
+        offline
+          ? { status: 'unconfirmed', errorMessage: 'Failed to fetch' }
+          : { status: 'invoice_closed', lifecycleStatus: 'invoice_closed' },
+      onResult: (result, reason) => results.push({ status: result.status, reason }),
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+    });
+
+    assert.equal(await monitor.triggerCheck('poll'), 'checked');
+    offline = false;
+    assert.equal(await monitor.triggerCheck('online'), 'checked');
+
+    assert.deepEqual(results, [
+      { status: 'unconfirmed', reason: 'poll' },
+      { status: 'invoice_closed', reason: 'online' },
+    ]);
+  });
+
+  it('7. تحديث الصفحة أثناء العدّ التنازلي يحافظ على نفس exitDeadlineAt دون إعادة ضبطه', async () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_500_000_000;
+    const firstMarker = markSessionEnded('qr_keep_deadline', 'uid-1', 'session_closed', storage, {
+      now: t0,
+    });
+    const secondMarker = markSessionEnded('qr_keep_deadline', 'uid-1', 'invoice_closed', storage, {
+      now: t0 + 1800,
+    });
+    assert.ok(firstMarker);
+    assert.ok(secondMarker);
+
+    assert.equal(secondMarker.exitDeadlineAt, firstMarker.exitDeadlineAt);
+    assert.equal(secondMarker.exitDeadlineAt, t0 + SESSION_EXIT_COUNTDOWN_MS);
+
+    const ticks: number[] = [];
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: (_reason, secondsLeft) => ticks.push(secondsLeft),
+      cleanupRealtime: () => undefined,
+      clearUiState: () => undefined,
+      navigateHome: () => undefined,
+      now: () => t0 + 1800,
+      setInterval: () => 7,
+      clearInterval: () => undefined,
+    });
+    const triggered = coordinator.trigger(
+      'session_closed',
+      undefined,
+      secondMarker.exitDeadlineAt
+    );
+    assert.equal(triggered, true);
+    assert.deepEqual(ticks, [2]);
+
+    const refreshed = await connectTableSession('qr_keep_deadline', {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-1' }),
+        now: () => t0 + 1800,
+      }),
+    });
+    assert.equal(refreshed.errorKind, 'session_closed');
+    assert.equal(refreshed.exitDeadlineAt, firstMarker.exitDeadlineAt);
+  });
+
+  it('8. انتهاء الموعد exitDeadlineAt أثناء إغلاق الصفحة يحوّل فورًا إلى /q/ دون تشغيل مؤقت', async () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_510_000_000;
+    const marker = markSessionEnded('qr_expired_deadline', 'uid-1', 'invoice_closed', storage, {
+      now: t0,
+    });
+    assert.ok(marker);
+
+    let intervalCalls = 0;
+    const navigated: string[] = [];
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: () => undefined,
+      cleanupRealtime: () => undefined,
+      clearUiState: () => undefined,
+      navigateHome: (reason) => navigated.push(`${QREZA_HOME_PATH}:${reason}`),
+      now: () => t0 + SESSION_EXIT_COUNTDOWN_MS + 50,
+      setInterval: () => {
+        intervalCalls += 1;
+        return 1;
+      },
+      clearInterval: () => undefined,
+    });
+
+    const outcome = coordinator.trigger('invoice_closed', undefined, marker.exitDeadlineAt);
+    assert.equal(outcome, true);
+    assert.equal(intervalCalls, 0);
+    assert.deepEqual(navigated, [`${QREZA_HOME_PATH}:invoice_closed`]);
+  });
+
+  it('9. استجابة open متأخرة تصل بعد قفل الإغلاق يتم تجاهلها عبر epoch ولا تلغي الخروج', async () => {
+    const epoch = createSessionEpochController();
+    epoch.beginSession('sess-race-1');
+
+    let resolveLateOpen!: (value: CustomerSessionLifecycleResult) => void;
+    const received: CustomerSessionLifecycleResult[] = [];
+    const monitor = createLifecycleMonitor({
+      epoch,
+      fetchLifecycle: () =>
+        new Promise<CustomerSessionLifecycleResult>((resolve) => {
+          resolveLateOpen = resolve;
+        }),
+      onResult: (result) => received.push(result),
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+    });
+
+    const pendingCheck = monitor.triggerCheck('poll');
+    assert.equal(monitor.isInFlight(), true);
+
+    epoch.lock();
+    assert.equal(epoch.isLocked(), true);
+
+    resolveLateOpen({ status: 'open', lifecycleStatus: 'open' });
+    const checkStatus = await pendingCheck;
+
+    assert.equal(checkStatus, 'stale');
+    assert.deepEqual(received, []);
+    assert.equal(await monitor.triggerCheck('visibility'), 'locked');
+  });
+
+  it('10. استجابة refreshMenu متأخرة بعد قفل الجلسة لا تُطبَّق بفضل فحص epoch', async () => {
+    const epoch = createSessionEpochController();
+    epoch.beginSession('sess-menu-race');
+    const menuToken = epoch.capture();
+    assert.ok(menuToken);
+
+    epoch.lock();
+    const shouldApplyMenu = epoch.isCurrent(menuToken);
+    assert.equal(shouldApplyMenu, false);
+
+    let applied = false;
+    const decision = await processMenuRefreshDecision({
+      previousCategoryCount: 2,
+      nextMenu: { categories: [] },
+      hasActiveSession: false,
+      isVerificationInFlight: false,
+      isExitTriggered: () => epoch.isLocked(),
+      verifyServerClosure: async () => 'open',
+      onApplyMenu: () => {
+        applied = true;
+      },
+      onConfirmClose: () => undefined,
+    });
+    assert.equal(decision, 'ignored');
+    assert.equal(applied, false);
+
+    const liveSrc = readFileSync(
+      new URL('../src/components/live/LiveCustomerApp.tsx', import.meta.url),
+      'utf8'
+    );
+    assert.match(liveSrc, /epochControllerRef\.current\.isCurrent\(token\)/);
+  });
+
+  it('11. منع تكرار مؤقت العدّ التنازلي ومنع تداخل أكثر من طلب lifecycle واحد', async () => {
+    let timerCount = 0;
+    const ticks: number[] = [];
+    const now = 1_700_520_000_000;
+    const coordinator = createForcedExitCoordinator({
+      onCountdownTick: (_r, s) => ticks.push(s),
+      cleanupRealtime: () => undefined,
+      clearUiState: () => undefined,
+      navigateHome: () => undefined,
+      now: () => now,
+      setInterval: () => {
+        timerCount += 1;
+        return timerCount;
+      },
+      clearInterval: () => undefined,
+    });
+    assert.equal(coordinator.trigger('session_closed', undefined, now + 3000), true);
+    assert.equal(coordinator.trigger('invoice_closed', undefined, now + 5000), false);
+    assert.equal(timerCount, 1);
+    assert.deepEqual(ticks, [3]);
+
+    const epoch = createSessionEpochController();
+    epoch.beginSession('sess-single-flight');
+    let release!: (value: CustomerSessionLifecycleResult) => void;
+    let fetchCount = 0;
+    let monitorIntervals = 0;
+    const monitor = createLifecycleMonitor({
+      epoch,
+      intervalMs: LIFECYCLE_POLL_INTERVAL_MS,
+      fetchLifecycle: () => {
+        fetchCount += 1;
+        return new Promise<CustomerSessionLifecycleResult>((resolve) => {
+          release = resolve;
+        });
+      },
+      onResult: () => undefined,
+      setInterval: (_fn, ms) => {
+        assert.equal(ms, 3000);
+        monitorIntervals += 1;
+        return monitorIntervals;
+      },
+      clearInterval: () => undefined,
+    });
+
+    monitor.start();
+    monitor.start();
+    assert.equal(monitorIntervals, 1);
+
+    const first = monitor.triggerCheck('poll');
+    const second = await monitor.triggerCheck('realtime');
+    assert.equal(second, 'in_flight');
+    assert.equal(fetchCount, 1);
+
+    release({ status: 'open', lifecycleStatus: 'open' });
+    assert.equal(await first, 'checked');
+    assert.equal(monitor.isInFlight(), false);
+    monitor.stop();
+    assert.equal(monitor.isRunning(), false);
+  });
+
+  it('12. لا إنشاء تلقائي لجلسة عبر join_or_create_table_session_v1 بعد Refresh مع وجود علامة إغلاق', async () => {
+    const storage = createMemoryStorage();
+    const now = 1_700_530_000_000;
+    markSessionEnded('qr_no_recreate', 'uid-closed', 'invoice_closed', storage, { now });
+
+    const rpcCalls: string[] = [];
+    const result = await connectTableSession('qr_no_recreate', {
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-closed' }),
+        now: () => now + 1000,
+        rpc: async (fn) => {
+          rpcCalls.push(fn);
+          return { data: null, error: { message: 'Failed to fetch' } };
+        },
+      }),
+    });
+
+    assert.equal(rpcCalls.includes('join_or_create_table_session_v1'), false);
+    assert.equal(result.errorKind, 'invoice_closed');
+    assert.equal(result.isClosed, false);
+    assert.equal(result.session, null);
+    assert.equal(result.exitDeadlineAt, now + SESSION_EXIT_COUNTDOWN_MS);
+    assert.ok(loadEndedSessionMarker('qr_no_recreate', 'uid-closed', storage));
+  });
+
+  it('13. مسح QR فعلي جديد بالكاميرا يسمح بمحاولة الانضمام ويمسح علامة الانتهاء فقط بعد فتح مؤكد', async () => {
+    const storage = createMemoryStorage();
+    const now = 1_700_540_000_000;
+    markSessionEnded('qr_fresh_scan', 'uid-1', 'session_closed', storage, { now });
+
+    const freshSignal = createCameraScanSignal('qr_fresh_scan');
+    const failedScanJoin = await connectTableSession('qr_fresh_scan', {
+      freshScanSignal: freshSignal,
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-1' }),
+        now: () => now + 5000,
+        rpc: async () => ({ data: null, error: { message: 'Network error' } }),
+      }),
+    });
+    assert.equal(failedScanJoin.session, null);
+    assert.ok(failedScanJoin.error);
+    assert.ok(loadEndedSessionMarker('qr_fresh_scan', 'uid-1', storage));
+
+    const calledFns: string[] = [];
+    const secondSignal = createCameraScanSignal('qr_fresh_scan');
+    const okScanJoin = await connectTableSession('qr_fresh_scan', {
+      freshScanSignal: secondSignal,
+      deps: makeBaseDeps({
+        storage,
+        ensureAuth: async () => ({ authUid: 'uid-1' }),
+        now: () => now + 8000,
+        rpc: async (fn) => {
+          calledFns.push(fn);
+          if (fn === 'join_or_create_table_session_v1') {
+            return {
+              data: {
+                restaurant_id: 'r1',
+                table: { id: 't1', number: '4', service_status: 'open' },
+                session: { id: 'sess-new-after-scan', status: 'open' },
+              },
+              error: null,
+            };
+          }
+          return { data: null, error: null };
+        },
+      }),
+    });
+    assert.deepEqual(calledFns, ['join_or_create_table_session_v1']);
+    assert.equal(okScanJoin.error, null);
+    assert.equal(okScanJoin.session?.sessionId, 'sess-new-after-scan');
+    assert.equal(loadEndedSessionMarker('qr_fresh_scan', 'uid-1', storage), null);
+  });
+
+  it('14. حظر الطلبات والتفاعلات أثناء التجميد أو بعد تأكيد الإغلاق مع بقاء Realtime مساعدًا فقط', () => {
+    const liveSrc = readFileSync(
+      new URL('../src/components/live/LiveCustomerApp.tsx', import.meta.url),
+      'utf8'
+    );
+
+    assert.equal(LIFECYCLE_POLL_INTERVAL_MS, 3000);
+    assert.equal(
+      LIFECYCLE_VERIFYING_USER_MESSAGE,
+      'جارٍ التحقق من حالة الطاولة، يرجى الانتظار'
+    );
+    assert.ok(LIFECYCLE_INVOICE_MISSING_USER_MESSAGE.includes('الفاتورة'));
+
+    assert.match(liveSrc, /createLifecycleMonitor\(/);
+    assert.match(liveSrc, /createSessionEpochController\(/);
+    assert.match(liveSrc, /isInteractionLockedRef\.current\s*=\s*true/);
+    assert.match(liveSrc, /epochControllerRef\.current\.lock\(\)/);
+    assert.match(liveSrc, /lifecycleMonitorRef\.current\?\.stop\(\)/);
+    assert.match(liveSrc, /triggerCheck\('online'\)/);
+    assert.match(liveSrc, /triggerCheck\('visibility'\)/);
+    assert.match(liveSrc, /triggerCheck\('realtime'\)/);
+
+    const blockCallCount = (liveSrc.match(/blockIfFrozenOrLocked\(\)/g) ?? []).length;
+    assert.ok(
+      blockCallCount >= 10,
+      `Expected blockIfFrozenOrLocked() across all interactive handlers, found ${blockCallCount}`
+    );
+
+    assert.match(liveSrc, /lifecycleFreeze\.message/);
+    assert.match(liveSrc, /<SessionClosingOverlay secondsLeft=\{closingState\.secondsLeft\} \/>/);
+    assert.doesNotMatch(liveSrc, /fetchSharedInvoice\(/);
+  });
+
+  it('15. استجابة lifecycle_status=open المتعارضة مع session/invoice/membership المغلقة تُرجع unconfirmed', () => {
+    const revokedMember = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'open',
+      membership_status: 'revoked',
+      table_service_status: 'open',
+    });
+    assert.equal(revokedMember.status, 'unconfirmed');
+
+    const closedInvoice = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'paid',
+      membership_status: 'active',
+      table_service_status: 'open',
+    });
+    assert.equal(closedInvoice.status, 'unconfirmed');
+
+    const closedSession = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'revoked',
+      invoice_status: 'open',
+      membership_status: 'active',
+      table_service_status: 'open',
+    });
+    assert.equal(closedSession.status, 'unconfirmed');
+  });
+
+  it('16. شاشة الإغلاق SessionClosingOverlay تعرض العد التنازلي 3 -> 2 -> 1 ثم تحوّل إلى /q/ وتستكمل المتبقي بعد Refresh', () => {
+    const storage = createMemoryStorage();
+    let now = 1_700_600_000_000;
+    const marker = markSessionEnded('qr_overlay_flow', 'uid-1', 'session_closed', storage, {
+      now,
+    });
+    assert.ok(marker?.exitDeadlineAt);
+
+    let tickCb: (() => void) | null = null;
+    const renderedTicks: Array<{ sec: 1 | 2 | 3; html: string }> = [];
+    const navigated: string[] = [];
+
+    const firstCoordinator = createForcedExitCoordinator({
+      onCountdownTick: (_reason, sec) => {
+        const html = renderToStaticMarkup(createElement(SessionClosingOverlay, { secondsLeft: sec }));
+        renderedTicks.push({ sec, html });
+      },
+      cleanupRealtime: () => undefined,
+      clearUiState: () => undefined,
+      navigateHome: () => navigated.push(QREZA_HOME_PATH),
+      now: () => now,
+      setInterval: (fn) => {
+        tickCb = fn;
+        return 1;
+      },
+      clearInterval: () => {
+        tickCb = null;
+      },
+    });
+
+    assert.equal(firstCoordinator.trigger('session_closed', undefined, marker.exitDeadlineAt), true);
+    assert.equal(renderedTicks.length, 1);
+    assert.equal(renderedTicks[0].sec, 3);
+    assert.ok(renderedTicks[0].html.includes(SESSION_CLOSING_TITLE));
+    assert.ok(renderedTicks[0].html.includes(getSessionClosingSubtitle(3)));
+
+    // محاكاة مرور 1.2 ثانية ثم تحديث الصفحة قبل انتهاء العد
+    now += 1200;
+    const resumedTicks: number[] = [];
+    const resumedCoordinator = createForcedExitCoordinator({
+      onCountdownTick: (_reason, sec) => resumedTicks.push(sec),
+      cleanupRealtime: () => undefined,
+      clearUiState: () => undefined,
+      navigateHome: () => navigated.push(QREZA_HOME_PATH),
+      now: () => now,
+      setInterval: (fn) => {
+        tickCb = fn;
+        return 2;
+      },
+      clearInterval: () => {
+        tickCb = null;
+      },
+    });
+
+    assert.equal(
+      resumedCoordinator.trigger('session_closed', undefined, marker.exitDeadlineAt),
+      true
+    );
+    assert.deepEqual(resumedTicks, [2]);
+
+    // محاكاة مرور ثانية إضافية ثم الانتهاء الكامل
+    now += 1000;
+    assert.ok(tickCb);
+    (tickCb as () => void)();
+    assert.deepEqual(resumedTicks, [2, 1]);
+    assert.equal(navigated.length, 0);
+
+    now += 900;
+    assert.ok(tickCb);
+    (tickCb as () => void)();
+    assert.deepEqual(navigated, [QREZA_HOME_PATH]);
   });
 });
 

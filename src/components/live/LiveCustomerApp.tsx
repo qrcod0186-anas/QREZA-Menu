@@ -12,7 +12,6 @@ import {
 } from '../../services/orderRpcService';
 import { subscribeToLiveChannels } from '../../services/realtimeService';
 import {
-  checkActiveSessionClosure,
   classifyExplicitSessionClosedError,
   clearLocalLiveCart,
   clearSessionHint,
@@ -28,6 +27,16 @@ import {
   type EndedSessionReason,
   type FreshQrScanSignal,
 } from '../../services/sessionService';
+import {
+  createLifecycleMonitor,
+  createSessionEpochController,
+  fetchCustomerSessionLifecycle,
+  LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
+  LIFECYCLE_POLL_INTERVAL_MS,
+  LIFECYCLE_VERIFYING_USER_MESSAGE,
+  type CustomerSessionLifecycleResult,
+  type LifecycleMonitor,
+} from '../../services/sessionLifecycleService';
 import type { RealtimeCloseReason } from '../../services/realtimeService';
 import {
   createForcedExitCoordinator,
@@ -171,6 +180,10 @@ export function LiveCustomerApp({
     deadlineAt: number;
     secondsLeft: 1 | 2 | 3;
   } | null>(null);
+  const [lifecycleFreeze, setLifecycleFreeze] = useState<{
+    status: 'invoice_missing' | 'unconfirmed';
+    message: string;
+  } | null>(null);
   const [session, setSession] = useState<LiveTableSession | null>(null);
 
   const [categories, setCategories] = useState<MenuCategory[]>([]);
@@ -207,10 +220,20 @@ export function LiveCustomerApp({
   const isMountedRef = useRef(true);
   const realtimeCleanupRef = useRef<(() => void) | null>(null);
   const exitCoordinatorRef = useRef<ForcedExitCoordinator | null>(null);
+  const epochControllerRef = useRef(createSessionEpochController());
+  const lifecycleMonitorRef = useRef<LifecycleMonitor | null>(null);
+  const isInteractionLockedRef = useRef(false);
+  const lifecycleFreezeRef = useRef<{
+    status: 'invoice_missing' | 'unconfirmed';
+    message: string;
+  } | null>(null);
   const activeSessionRef = useRef<LiveTableSession | null>(null);
   const prevMenuCountRef = useRef<number>(0);
   const closureVerifyInFlightRef = useRef<boolean>(false);
   const onForceExitToHomeRef = useRef(onForceExitToHome);
+  const applyLifecycleResultRef = useRef<
+    (result: CustomerSessionLifecycleResult, activeSession: LiveTableSession) => void
+  >(() => undefined);
 
   useEffect(() => {
     onForceExitToHomeRef.current = onForceExitToHome;
@@ -301,6 +324,8 @@ export function LiveCustomerApp({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      lifecycleMonitorRef.current?.stop();
+      epochControllerRef.current.lock();
       exitCoordinatorRef.current?.cancel();
       cleanupRealtimeSubscriptions();
       if (toastTimerRef.current !== null) {
@@ -316,6 +341,13 @@ export function LiveCustomerApp({
       activeSessionId?: string,
       activeAuthUid?: string
     ) => {
+      // قفل الجيل والتفاعلات فورًا وإيقاف المراقبة قبل أي تنظيف لمنع أي استجابة قديمة أو طلب جديد
+      isInteractionLockedRef.current = true;
+      epochControllerRef.current.lock();
+      lifecycleMonitorRef.current?.stop();
+      lifecycleFreezeRef.current = null;
+      setLifecycleFreeze(null);
+
       // 1) حفظ علامة الإغلاق وموعد exitDeadlineAt أولًا قبل أي تنظيف أو تحويل
       if (
         activeQrPayload &&
@@ -359,22 +391,79 @@ export function LiveCustomerApp({
     [cleanupRealtimeSubscriptions, clearLiveSessionUi, triggerForcedExitToHome]
   );
 
+  const applyLifecycleResult = useCallback(
+    (result: CustomerSessionLifecycleResult, activeSession: LiveTableSession) => {
+      if (
+        !isMountedRef.current ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered()
+      ) {
+        return;
+      }
+
+      if (result.status === 'open') {
+        if (lifecycleFreezeRef.current !== null) {
+          lifecycleFreezeRef.current = null;
+          setLifecycleFreeze(null);
+        }
+        return;
+      }
+
+      if (result.status === 'session_closed' || result.status === 'invoice_closed') {
+        handleSessionClosed(
+          result.status,
+          activeSession.qrPayload,
+          activeSession.sessionId,
+          activeSession.authUid
+        );
+        return;
+      }
+
+      if (result.status === 'table_closed') {
+        handleSessionClosed(
+          'table_closed',
+          activeSession.qrPayload,
+          activeSession.sessionId,
+          activeSession.authUid
+        );
+        return;
+      }
+
+      // الحالات غير المحسومة (invoice_missing أو unconfirmed):
+      // تجميد إرسال الطلبات مؤقتًا وإظهار رسالة التحقق دون إغلاق مؤكد أو مسح المنيو أو علامات الانتهاء
+      const freezeState =
+        result.status === 'invoice_missing'
+          ? {
+              status: 'invoice_missing' as const,
+              message: LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
+            }
+          : {
+              status: 'unconfirmed' as const,
+              message: LIFECYCLE_VERIFYING_USER_MESSAGE,
+            };
+      lifecycleFreezeRef.current = freezeState;
+      setLifecycleFreeze(freezeState);
+    },
+    [handleSessionClosed]
+  );
+
+  useEffect(() => {
+    applyLifecycleResultRef.current = applyLifecycleResult;
+  }, [applyLifecycleResult]);
+
+  // لا نعتمد على أخطاء get_shared_invoice_v1 أو RPCs الحية وحدها كإثبات نهائي للإغلاق؛
+  // بل نحوّل أي مؤشر إغلاق صريح إلى فحص فوري عبر get_customer_session_lifecycle_v1.
   const handleRpcErrorIfClosed = useCallback(
     (rpcError: unknown, activeSession: LiveTableSession | null): EndedSessionReason | null => {
       if (!activeSession || !rpcError || typeof rpcError !== 'object') return null;
-      const closedReason = classifyExplicitSessionClosedError(
+      const closedHint = classifyExplicitSessionClosedError(
         rpcError as Parameters<typeof classifyExplicitSessionClosedError>[0]
       );
-      if (!closedReason) return null;
-      handleSessionClosed(
-        closedReason,
-        activeSession.qrPayload,
-        activeSession.sessionId,
-        activeSession.authUid
-      );
-      return closedReason;
+      if (!closedHint) return null;
+      void lifecycleMonitorRef.current?.triggerCheck('manual');
+      return null;
     },
-    [handleSessionClosed]
+    []
   );
 
   const refreshInvoice = useCallback(
@@ -382,19 +471,23 @@ export function LiveCustomerApp({
       activeSession: LiveTableSession,
       options?: { silent?: boolean }
     ): Promise<ServerClosureCheckOutcome> => {
+      const token = epochControllerRef.current.capture();
+      if (!token) return 'unconfirmed';
+
       try {
         const result = await fetchSharedInvoiceResult(activeSession.sessionId);
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) {
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
           return 'unconfirmed';
         }
         if (result.closureReason) {
-          handleSessionClosed(
-            result.closureReason,
-            activeSession.qrPayload,
-            activeSession.sessionId,
-            activeSession.authUid
-          );
-          return result.closureReason;
+          // الفاتورة مؤشر مساعد فقط؛ التأكيد النهائي عبر get_customer_session_lifecycle_v1
+          void lifecycleMonitorRef.current?.triggerCheck('manual');
+          return 'unconfirmed';
         }
         if (result.invoice && result.confirmedOpen) {
           setInvoice(result.invoice);
@@ -402,16 +495,15 @@ export function LiveCustomerApp({
         }
         return 'unconfirmed';
       } catch (err) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) {
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
           return 'unconfirmed';
         }
-        const closedReason = handleRpcErrorIfClosed(
-          extractRpcErrorFromUnknown(err),
-          activeSession
-        );
-        if (closedReason) {
-          return closedReason;
-        }
+        handleRpcErrorIfClosed(extractRpcErrorFromUnknown(err), activeSession);
         if (!options?.silent) {
           showToast(
             err instanceof Error ? err.message : 'تعذر تحديث الفاتورة المشتركة.',
@@ -421,48 +513,59 @@ export function LiveCustomerApp({
         return 'unconfirmed';
       }
     },
-    [handleRpcErrorIfClosed, handleSessionClosed, showToast]
+    [handleRpcErrorIfClosed, showToast]
   );
 
   const verifyServerClosureOnEmptyMenu = useCallback(
     async (activeSession: LiveTableSession): Promise<ServerClosureCheckOutcome> => {
-      const invoiceOutcome = await refreshInvoice(activeSession, { silent: true });
-      if (
-        invoiceOutcome === 'invoice_closed' ||
-        invoiceOutcome === 'session_closed' ||
-        invoiceOutcome === 'table_closed'
-      ) {
-        return invoiceOutcome;
-      }
+      const token = epochControllerRef.current.capture();
+      if (!token) return 'unconfirmed';
 
-      // فحص حالة الجلسة عبر restore_session_customer_v1 (قراءة فقط دون join_or_create)
-      const sessionOutcome = await checkActiveSessionClosure(
-        activeSession.sessionId,
-        activeSession.qrPayload,
-        activeSession.authUid
+      // المرجع النهائي لحالة الجلسة عند اختفاء المنيو هو get_customer_session_lifecycle_v1 فقط
+      const lifecycleResult = await fetchCustomerSessionLifecycle(
+        activeSession.sessionId
       );
       if (
-        sessionOutcome === 'invoice_closed' ||
-        sessionOutcome === 'session_closed' ||
-        sessionOutcome === 'table_closed'
+        !isMountedRef.current ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered() ||
+        !epochControllerRef.current.isCurrent(token)
       ) {
-        return sessionOutcome;
+        return 'unconfirmed';
       }
 
-      if (invoiceOutcome === 'open' && sessionOutcome === 'open') {
+      applyLifecycleResultRef.current(lifecycleResult, activeSession);
+      if (
+        lifecycleResult.status === 'session_closed' ||
+        lifecycleResult.status === 'invoice_closed' ||
+        lifecycleResult.status === 'table_closed'
+      ) {
+        return lifecycleResult.status;
+      }
+      if (lifecycleResult.status === 'open') {
         return 'open';
       }
       return 'unconfirmed';
     },
-    [refreshInvoice]
+    []
   );
 
   const refreshMenu = useCallback(
     async (restaurantId: string) => {
+      const token = epochControllerRef.current.capture();
+      if (!token) return;
+
       try {
         setMenuLoading(true);
         const menu = await fetchLiveMenu(restaurantId);
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
+          return;
+        }
         const activeSession = activeSessionRef.current;
 
         await processMenuRefreshDecision({
@@ -471,7 +574,10 @@ export function LiveCustomerApp({
           hasActiveSession: Boolean(activeSession),
           isVerificationInFlight: closureVerifyInFlightRef.current,
           isExitTriggered: () =>
-            !isMountedRef.current || Boolean(exitCoordinatorRef.current?.hasTriggered()),
+            !isMountedRef.current ||
+            isInteractionLockedRef.current ||
+            !epochControllerRef.current.isCurrent(token) ||
+            Boolean(exitCoordinatorRef.current?.hasTriggered()),
           setVerificationInFlight: (inFlight) => {
             closureVerifyInFlightRef.current = inFlight;
           },
@@ -480,6 +586,12 @@ export function LiveCustomerApp({
             return verifyServerClosureOnEmptyMenu(activeSession);
           },
           onApplyMenu: (nextMenu) => {
+            if (
+              isInteractionLockedRef.current ||
+              !epochControllerRef.current.isCurrent(token)
+            ) {
+              return;
+            }
             prevMenuCountRef.current = nextMenu.categories.length;
             // لا نمسح السلة أبداً عند تحديث المنيو
             setCategories(nextMenu.categories);
@@ -497,13 +609,24 @@ export function LiveCustomerApp({
           },
         });
       } catch (err) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
+          return;
+        }
         showToast(
           err instanceof Error ? err.message : 'تعذر تحديث المنيو حالياً.',
           'fa-triangle-exclamation'
         );
       } finally {
-        if (isMountedRef.current && !exitCoordinatorRef.current?.hasTriggered()) {
+        if (
+          isMountedRef.current &&
+          !isInteractionLockedRef.current &&
+          !exitCoordinatorRef.current?.hasTriggered()
+        ) {
           setMenuLoading(false);
         }
       }
@@ -513,9 +636,19 @@ export function LiveCustomerApp({
 
   const refreshNotifications = useCallback(
     async (sessionId: string) => {
+      const token = epochControllerRef.current.capture();
+      if (!token) return;
+
       try {
         const list = await fetchCustomerNotifications(sessionId);
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
+          return;
+        }
         setNotifications(list);
         for (const notif of list) {
           if (
@@ -528,7 +661,14 @@ export function LiveCustomerApp({
           }
         }
       } catch (err) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
+          return;
+        }
         handleRpcErrorIfClosed(
           extractRpcErrorFromUnknown(err),
           activeSessionRef.current
@@ -612,6 +752,10 @@ export function LiveCustomerApp({
     }
 
     const active = result.session;
+    isInteractionLockedRef.current = false;
+    lifecycleFreezeRef.current = null;
+    setLifecycleFreeze(null);
+    epochControllerRef.current.beginSession(active.sessionId);
     activeSessionRef.current = active;
     prevMenuCountRef.current = 0;
     const savedCart = loadLocalLiveCart(active.sessionId);
@@ -643,7 +787,30 @@ export function LiveCustomerApp({
     void bootstrap();
   }, [bootstrap]);
 
-  // الاشتراك في قنوات Realtime الخاصة المطلوبة
+  // مراقبة دورة حياة الجلسة عبر get_customer_session_lifecycle_v1 كل 3 ثوانٍ
+  useEffect(() => {
+    if (!session) return;
+    const monitor = createLifecycleMonitor({
+      epoch: epochControllerRef.current,
+      fetchLifecycle: (sessionId) => fetchCustomerSessionLifecycle(sessionId),
+      onResult: (result) => {
+        applyLifecycleResultRef.current(result, session);
+      },
+      intervalMs: LIFECYCLE_POLL_INTERVAL_MS,
+    });
+    lifecycleMonitorRef.current = monitor;
+    monitor.start();
+    void monitor.triggerCheck('poll');
+
+    return () => {
+      monitor.stop();
+      if (lifecycleMonitorRef.current === monitor) {
+        lifecycleMonitorRef.current = null;
+      }
+    };
+  }, [session]);
+
+  // الاشتراك في قنوات Realtime الخاصة كوسيلة مساعدة فقط (المرجع النهائي هو lifecycle RPC)
   useEffect(() => {
     if (!session) return;
     let isMounted = true;
@@ -652,39 +819,44 @@ export function LiveCustomerApp({
       sessionId: session.sessionId,
       restaurantId: session.restaurantId,
       authUid: session.authUid,
-      onSessionUpdate: ({ isClosed, closeReason }) => {
-        if (!isMounted || exitCoordinatorRef.current?.hasTriggered()) return;
-        if (closeReason === 'table_closed' || isClosed) {
-          handleSessionClosed(
-            'table_closed',
-            session.qrPayload,
-            session.sessionId,
-            session.authUid
-          );
+      onSessionUpdate: () => {
+        if (
+          !isMounted ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered()
+        ) {
           return;
         }
-        if (closeReason === 'session_closed' || closeReason === 'invoice_closed') {
-          handleSessionClosed(
-            closeReason,
-            session.qrPayload,
-            session.sessionId,
-            session.authUid
-          );
-          return;
-        }
-        void refreshInvoice(session);
+        void lifecycleMonitorRef.current?.triggerCheck('realtime');
+        void refreshInvoice(session, { silent: true });
       },
       onMenuUpdate: () => {
-        if (!isMounted || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMounted ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered()
+        ) {
+          return;
+        }
         void refreshMenu(session.restaurantId);
       },
       onCustomerUpdate: () => {
-        if (!isMounted || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMounted ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered()
+        ) {
+          return;
+        }
         void refreshNotifications(session.sessionId);
-        void refreshInvoice(session);
+        void refreshInvoice(session, { silent: true });
       },
     }).then((unsub) => {
-      if (!isMounted || exitCoordinatorRef.current?.hasTriggered()) {
+      if (
+        !isMounted ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered()
+      ) {
         unsub();
       } else {
         cleanupRealtimeSubscriptions();
@@ -699,30 +871,49 @@ export function LiveCustomerApp({
   }, [
     session,
     cleanupRealtimeSubscriptions,
-    handleSessionClosed,
     refreshInvoice,
     refreshMenu,
     refreshNotifications,
   ]);
 
-  // إعادة تحميل البيانات عند عودة الشبكة أو فتح التبويب مجدداً
+  // فحص فوري لدورة الحياة وإعادة تحميل البيانات عند عودة الشبكة أو فتح التبويب مجدداً
   useEffect(() => {
     if (!session) return;
-    const reloadAll = () => {
-      if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
-      void refreshInvoice(session);
-      void refreshMenu(session.restaurantId);
-      void refreshNotifications(session.sessionId);
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        reloadAll();
+    const handleOnline = () => {
+      if (
+        !isMountedRef.current ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered()
+      ) {
+        return;
+      }
+      void lifecycleMonitorRef.current?.triggerCheck('online');
+      if (!lifecycleFreezeRef.current) {
+        void refreshInvoice(session, { silent: true });
+        void refreshMenu(session.restaurantId);
+        void refreshNotifications(session.sessionId);
       }
     };
-    window.addEventListener('online', reloadAll);
+    const handleVisibility = () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        !isMountedRef.current ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered()
+      ) {
+        return;
+      }
+      void lifecycleMonitorRef.current?.triggerCheck('visibility');
+      if (!lifecycleFreezeRef.current) {
+        void refreshInvoice(session, { silent: true });
+        void refreshMenu(session.restaurantId);
+        void refreshNotifications(session.sessionId);
+      }
+    };
+    window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
-      window.removeEventListener('online', reloadAll);
+      window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [session, refreshInvoice, refreshMenu, refreshNotifications]);
@@ -891,12 +1082,25 @@ export function LiveCustomerApp({
   const showCategoryView =
     searchQuery.trim() !== '' || activeCategoryId !== null;
 
+  const blockIfFrozenOrLocked = (): boolean => {
+    if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) {
+      return true;
+    }
+    if (lifecycleFreezeRef.current) {
+      showToast(lifecycleFreezeRef.current.message, 'fa-hourglass-half');
+      return true;
+    }
+    return false;
+  };
+
   const handleOpenItem = (item: MenuItem) => {
+    if (blockIfFrozenOrLocked()) return;
     setEditingCartItem(null);
     setDetailItem(item);
   };
 
   const handleEditCartItem = (entry: CartItem) => {
+    if (blockIfFrozenOrLocked()) return;
     const found = items.find((i) => i.id === entry.itemId);
     if (!found) {
       showToast('هذا الصنف لم يعد متاحاً للتعديل في المنيو الحالي', 'fa-circle-info');
@@ -907,6 +1111,7 @@ export function LiveCustomerApp({
   };
 
   const handleSaveItemToCart = (entry: CartItem, isEditing: boolean) => {
+    if (blockIfFrozenOrLocked()) return;
     const nextCart = upsertCartItem(
       cart,
       entry,
@@ -924,6 +1129,7 @@ export function LiveCustomerApp({
   };
 
   const handleChangeCartQty = (cartItemId: string, delta: number) => {
+    if (blockIfFrozenOrLocked()) return;
     const nextCart = changeCartItemQty(cart, cartItemId, delta);
     persistCart(nextCart, null);
     if (nextCart.length === 0) {
@@ -932,6 +1138,7 @@ export function LiveCustomerApp({
   };
 
   const handleRemoveCartItem = (cartItemId: string) => {
+    if (blockIfFrozenOrLocked()) return;
     const nextCart = removeCartItemById(cart, cartItemId);
     persistCart(nextCart, null);
     if (nextCart.length === 0) {
@@ -940,6 +1147,7 @@ export function LiveCustomerApp({
   };
 
   const handleOpenCart = () => {
+    if (blockIfFrozenOrLocked()) return;
     if (cart.length === 0) {
       showToast('السلة فارغة، أضف أصنافاً أولاً', 'fa-circle-info');
       return;
@@ -948,6 +1156,7 @@ export function LiveCustomerApp({
   };
 
   const handleConfirmSendOrder = async () => {
+    if (blockIfFrozenOrLocked()) return;
     if (submittingLockRef.current || isSubmittingOrder) return;
     if (cart.length === 0) {
       showToast('لا يمكن إرسال طلب فارغ', 'fa-circle-exclamation');
@@ -960,6 +1169,7 @@ export function LiveCustomerApp({
 
     submittingLockRef.current = true;
     setIsSubmittingOrder(true);
+    const token = epochControllerRef.current.capture();
 
     try {
       const result = await submitOrderBatch(
@@ -969,7 +1179,14 @@ export function LiveCustomerApp({
       );
 
       if (!result.success) {
-        if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+        if (
+          !isMountedRef.current ||
+          isInteractionLockedRef.current ||
+          exitCoordinatorRef.current?.hasTriggered() ||
+          !epochControllerRef.current.isCurrent(token)
+        ) {
+          return;
+        }
         if (handleRpcErrorIfClosed(result.rpcError, session)) return;
         // نحتفظ بالسلة ومفتاح idempotency لإعادة المحاولة بأمان
         showToast(
@@ -979,6 +1196,7 @@ export function LiveCustomerApp({
         return;
       }
 
+      if (!epochControllerRef.current.isCurrent(token)) return;
       // تفريغ السلة فقط بعد تأكيد نجاح الخادم
       clearLocalLiveCart(session.sessionId);
       setCart([]);
@@ -998,16 +1216,26 @@ export function LiveCustomerApp({
       ]);
     } finally {
       submittingLockRef.current = false;
-      setIsSubmittingOrder(false);
+      if (isMountedRef.current && !isInteractionLockedRef.current) {
+        setIsSubmittingOrder(false);
+      }
     }
   };
 
   const handleConfirmBillRequest = async () => {
-    if (isRequestingBill || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (blockIfFrozenOrLocked() || isRequestingBill) return;
     setIsRequestingBill(true);
+    const token = epochControllerRef.current.capture();
     try {
       const res = await requestTableBill(session.sessionId);
-      if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+      if (
+        !isMountedRef.current ||
+        isInteractionLockedRef.current ||
+        exitCoordinatorRef.current?.hasTriggered() ||
+        !epochControllerRef.current.isCurrent(token)
+      ) {
+        return;
+      }
       if (!res.success) {
         if (handleRpcErrorIfClosed(res.rpcError, session)) return;
         showToast(
@@ -1020,14 +1248,18 @@ export function LiveCustomerApp({
       showToast('تم إرسال طلب الفاتورة بنجاح', 'fa-receipt');
       await refreshInvoice(session);
     } finally {
-      if (isMountedRef.current && !exitCoordinatorRef.current?.hasTriggered()) {
+      if (
+        isMountedRef.current &&
+        !isInteractionLockedRef.current &&
+        !exitCoordinatorRef.current?.hasTriggered()
+      ) {
         setIsRequestingBill(false);
       }
     }
   };
 
   const handleOpenWaiter = () => {
-    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (blockIfFrozenOrLocked()) return;
     const remainingSec = Math.ceil((waiterCooldownUntil - Date.now()) / 1000);
     if (remainingSec > 0) {
       showToast(
@@ -1040,9 +1272,17 @@ export function LiveCustomerApp({
   };
 
   const handleConfirmWaiterCall = async (reason: string, note: string) => {
-    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (blockIfFrozenOrLocked()) return;
+    const token = epochControllerRef.current.capture();
     const res = await callWaiter(session.sessionId, reason, note);
-    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (
+      !isMountedRef.current ||
+      isInteractionLockedRef.current ||
+      exitCoordinatorRef.current?.hasTriggered() ||
+      !epochControllerRef.current.isCurrent(token)
+    ) {
+      return;
+    }
     if (!res.success) {
       if (handleRpcErrorIfClosed(res.rpcError, session)) return;
       if (res.cooldownSeconds && res.cooldownSeconds > 0) {
@@ -1062,9 +1302,17 @@ export function LiveCustomerApp({
   };
 
   const handleMarkNotificationRead = async (notificationId: string) => {
-    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (blockIfFrozenOrLocked()) return;
+    const token = epochControllerRef.current.capture();
     const res = await markCustomerNotificationRead(notificationId);
-    if (!isMountedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+    if (
+      !isMountedRef.current ||
+      isInteractionLockedRef.current ||
+      exitCoordinatorRef.current?.hasTriggered() ||
+      !epochControllerRef.current.isCurrent(token)
+    ) {
+      return;
+    }
     if (!res.success) {
       if (handleRpcErrorIfClosed(res.rpcError, session)) return;
       showToast(
@@ -1088,11 +1336,28 @@ export function LiveCustomerApp({
             session={session}
             invoice={invoice}
             notifications={notifications}
-            onOpenOrderStatus={() => setIsOrderStatusOpen(true)}
+            onOpenOrderStatus={() => {
+              if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+              setIsOrderStatusOpen(true);
+            }}
             onOpenWaiter={handleOpenWaiter}
-            onOpenBill={() => setIsBillOpen(true)}
+            onOpenBill={() => {
+              if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+              setIsBillOpen(true);
+            }}
             onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
           />
+
+          {lifecycleFreeze && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mx-4 mt-2 rounded-2xl border border-gold/40 bg-slatePanel px-4 py-2.5 flex items-center gap-2.5 text-xs text-gold-light"
+            >
+              <i className="fa-solid fa-circle-notch fa-spin text-gold shrink-0" />
+              <span>{lifecycleFreeze.message}</span>
+            </div>
+          )}
 
           <SearchBar
             value={searchQuery}
@@ -1185,7 +1450,10 @@ export function LiveCustomerApp({
         invoice={invoice}
         notifications={notifications}
         onClose={() => setIsOrderStatusOpen(false)}
-        onOpenBill={() => setIsBillOpen(true)}
+        onOpenBill={() => {
+          if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+          setIsBillOpen(true);
+        }}
         onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
       />
 
