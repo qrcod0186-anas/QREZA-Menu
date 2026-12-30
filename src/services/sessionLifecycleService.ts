@@ -39,6 +39,47 @@ export interface CustomerSessionLifecycleResult {
   errorMessage?: string;
 }
 
+export interface LifecycleFreezeState {
+  status: 'invoice_missing' | 'unconfirmed';
+  message: string;
+}
+
+/**
+ * حالة التجميد الابتدائية بمجرد نجاح connectTableSession وقبل وصول أول تأكيد
+ * موثوق من get_customer_session_lifecycle_v1.
+ */
+export function createInitialLifecycleFreezeState(): LifecycleFreezeState {
+  return {
+    status: 'unconfirmed',
+    message: LIFECYCLE_VERIFYING_USER_MESSAGE,
+  };
+}
+
+/**
+ * تحديث حالة التجميد وفق نتيجة lifecycle:
+ * - لا يُرفع التجميد (null) إلا عند وصول status === 'open'.
+ * - invoice_missing يُبقي التجميد برسالة الفاتورة.
+ * - unconfirmed يُبقي التجميد برسالة التحقق.
+ * - حالات الإغلاق تتولى إخراج الجلسة عبر مسار الإغلاق المخصص.
+ */
+export function resolveLifecycleFreezeUpdate(
+  result: CustomerSessionLifecycleResult
+): LifecycleFreezeState | null {
+  if (result.status === 'open') {
+    return null;
+  }
+  if (result.status === 'invoice_missing') {
+    return {
+      status: 'invoice_missing',
+      message: LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
+    };
+  }
+  return {
+    status: 'unconfirmed',
+    message: LIFECYCLE_VERIFYING_USER_MESSAGE,
+  };
+}
+
 export interface LifecycleRpcErrorLike {
   code?: unknown;
   message?: unknown;

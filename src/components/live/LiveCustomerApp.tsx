@@ -28,13 +28,14 @@ import {
   type FreshQrScanSignal,
 } from '../../services/sessionService';
 import {
+  createInitialLifecycleFreezeState,
   createLifecycleMonitor,
   createSessionEpochController,
   fetchCustomerSessionLifecycle,
-  LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
   LIFECYCLE_POLL_INTERVAL_MS,
-  LIFECYCLE_VERIFYING_USER_MESSAGE,
+  resolveLifecycleFreezeUpdate,
   type CustomerSessionLifecycleResult,
+  type LifecycleFreezeState,
   type LifecycleMonitor,
 } from '../../services/sessionLifecycleService';
 import type { RealtimeCloseReason } from '../../services/realtimeService';
@@ -180,10 +181,7 @@ export function LiveCustomerApp({
     deadlineAt: number;
     secondsLeft: 1 | 2 | 3;
   } | null>(null);
-  const [lifecycleFreeze, setLifecycleFreeze] = useState<{
-    status: 'invoice_missing' | 'unconfirmed';
-    message: string;
-  } | null>(null);
+  const [lifecycleFreeze, setLifecycleFreeze] = useState<LifecycleFreezeState | null>(null);
   const [session, setSession] = useState<LiveTableSession | null>(null);
 
   const [categories, setCategories] = useState<MenuCategory[]>([]);
@@ -223,10 +221,7 @@ export function LiveCustomerApp({
   const epochControllerRef = useRef(createSessionEpochController());
   const lifecycleMonitorRef = useRef<LifecycleMonitor | null>(null);
   const isInteractionLockedRef = useRef(false);
-  const lifecycleFreezeRef = useRef<{
-    status: 'invoice_missing' | 'unconfirmed';
-    message: string;
-  } | null>(null);
+  const lifecycleFreezeRef = useRef<LifecycleFreezeState | null>(null);
   const activeSessionRef = useRef<LiveTableSession | null>(null);
   const prevMenuCountRef = useRef<number>(0);
   const closureVerifyInFlightRef = useRef<boolean>(false);
@@ -431,16 +426,7 @@ export function LiveCustomerApp({
 
       // الحالات غير المحسومة (invoice_missing أو unconfirmed):
       // تجميد إرسال الطلبات مؤقتًا وإظهار رسالة التحقق دون إغلاق مؤكد أو مسح المنيو أو علامات الانتهاء
-      const freezeState =
-        result.status === 'invoice_missing'
-          ? {
-              status: 'invoice_missing' as const,
-              message: LIFECYCLE_INVOICE_MISSING_USER_MESSAGE,
-            }
-          : {
-              status: 'unconfirmed' as const,
-              message: LIFECYCLE_VERIFYING_USER_MESSAGE,
-            };
+      const freezeState = resolveLifecycleFreezeUpdate(result);
       lifecycleFreezeRef.current = freezeState;
       setLifecycleFreeze(freezeState);
     },
@@ -752,9 +738,11 @@ export function LiveCustomerApp({
     }
 
     const active = result.session;
+    // تفعيل التجميد فورًا قبل إتاحة الواجهة بحالة ready ولا يُرفع إلا بأول تأكيد open من RPC
+    const initialFreeze = createInitialLifecycleFreezeState();
     isInteractionLockedRef.current = false;
-    lifecycleFreezeRef.current = null;
-    setLifecycleFreeze(null);
+    lifecycleFreezeRef.current = initialFreeze;
+    setLifecycleFreeze(initialFreeze);
     epochControllerRef.current.beginSession(active.sessionId);
     activeSessionRef.current = active;
     prevMenuCountRef.current = 0;
@@ -1342,7 +1330,7 @@ export function LiveCustomerApp({
             }}
             onOpenWaiter={handleOpenWaiter}
             onOpenBill={() => {
-              if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+              if (blockIfFrozenOrLocked()) return;
               setIsBillOpen(true);
             }}
             onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
@@ -1451,7 +1439,7 @@ export function LiveCustomerApp({
         notifications={notifications}
         onClose={() => setIsOrderStatusOpen(false)}
         onOpenBill={() => {
-          if (isInteractionLockedRef.current || exitCoordinatorRef.current?.hasTriggered()) return;
+          if (blockIfFrozenOrLocked()) return;
           setIsBillOpen(true);
         }}
         onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}

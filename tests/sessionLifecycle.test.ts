@@ -50,6 +50,7 @@ import {
 } from '../src/utils/sessionExit.ts';
 import { resolveQrFromLocation } from '../src/utils/tableResolver.ts';
 import {
+  createInitialLifecycleFreezeState,
   createLifecycleMonitor,
   createSessionEpochController,
   fetchCustomerSessionLifecycle,
@@ -57,6 +58,7 @@ import {
   LIFECYCLE_POLL_INTERVAL_MS,
   LIFECYCLE_VERIFYING_USER_MESSAGE,
   parseCustomerSessionLifecycleResponse,
+  resolveLifecycleFreezeUpdate,
   type CustomerSessionLifecycleResult,
   type LifecycleCheckReason,
 } from '../src/services/sessionLifecycleService.ts';
@@ -3294,6 +3296,79 @@ describe('دورة حياة جلسة العميل الجديدة عبر get_cust
       table_service_status: 'closed',
     });
     assert.equal(revokedMemberTableClosed.status, 'unconfirmed');
+  });
+
+  it('21. التجميد الابتدائي يبدأ بحالة unconfirmed قبل أول استجابة lifecycle ولا يُرفع إلا عند تأكيد open صحيح', async () => {
+    let currentFreeze = createInitialLifecycleFreezeState();
+    assert.equal(currentFreeze.status, 'unconfirmed');
+    assert.equal(currentFreeze.message, LIFECYCLE_VERIFYING_USER_MESSAGE);
+
+    // unconfirmed يبقي التجميد
+    const afterUnconfirmed = resolveLifecycleFreezeUpdate({ status: 'unconfirmed' });
+    assert.ok(afterUnconfirmed);
+    assert.equal(afterUnconfirmed.status, 'unconfirmed');
+    assert.equal(afterUnconfirmed.message, LIFECYCLE_VERIFYING_USER_MESSAGE);
+
+    // invoice_missing يبقي التجميد برسالة الفاتورة
+    const afterInvoiceMissing = resolveLifecycleFreezeUpdate({
+      status: 'invoice_missing',
+      lifecycleStatus: 'invoice_missing',
+    });
+    assert.ok(afterInvoiceMissing);
+    assert.equal(afterInvoiceMissing.status, 'invoice_missing');
+    assert.equal(afterInvoiceMissing.message, LIFECYCLE_INVOICE_MISSING_USER_MESSAGE);
+
+    // استجابة open ناقصة لا ترفع التجميد لأنها تُحلَّل كـ unconfirmed
+    const partialOpen = await fetchCustomerSessionLifecycle('sess-init', async () => ({
+      data: {
+        lifecycle_status: 'open',
+        session_status: 'open',
+      },
+      error: null,
+    }));
+    assert.equal(partialOpen.status, 'unconfirmed');
+    assert.ok(resolveLifecycleFreezeUpdate(partialOpen));
+
+    // استجابة open مكتملة وصحيحة فقط هي التي ترفع التجميد
+    const confirmedOpen = await fetchCustomerSessionLifecycle('sess-init', async () => ({
+      data: {
+        lifecycle_status: 'open',
+        session_status: 'open',
+        invoice_status: 'open',
+        membership_status: 'active',
+        table_service_status: 'open',
+      },
+      error: null,
+    }));
+    assert.equal(confirmedOpen.status, 'open');
+    assert.equal(resolveLifecycleFreezeUpdate(confirmedOpen), null);
+  });
+
+  it('22. LiveCustomerApp يفعّل التجميد قبل setSession/ready ويمنع الطلب والنادل والفاتورة قبل أول تأكيد open', () => {
+    const liveSrc = readFileSync(
+      new URL('../src/components/live/LiveCustomerApp.tsx', import.meta.url),
+      'utf8'
+    );
+
+    const initialFreezeIdx = liveSrc.indexOf('createInitialLifecycleFreezeState()');
+    const freezeRefSetIdx = liveSrc.indexOf('lifecycleFreezeRef.current = initialFreeze');
+    const freezeStateSetIdx = liveSrc.indexOf('setLifecycleFreeze(initialFreeze)');
+    const setSessionIdx = liveSrc.indexOf('setSession(active)');
+    const setReadyIdx = liveSrc.indexOf("setBootState('ready')");
+
+    assert.ok(initialFreezeIdx > -1, 'Missing createInitialLifecycleFreezeState() in bootstrap');
+    assert.ok(freezeRefSetIdx > initialFreezeIdx && freezeRefSetIdx < setSessionIdx);
+    assert.ok(freezeStateSetIdx > initialFreezeIdx && freezeStateSetIdx < setReadyIdx);
+    assert.ok(setSessionIdx < setReadyIdx);
+
+    assert.match(liveSrc, /resolveLifecycleFreezeUpdate\(result\)/);
+
+    const billOpenBlockCount = (liveSrc.match(/onOpenBill=\{\(\) => \{\s*if \(blockIfFrozenOrLocked\(\)\) return;/g) ?? []).length;
+    assert.equal(billOpenBlockCount, 2, 'Both LiveTableActionBar and LiveOrderStatusModal onOpenBill must be guarded');
+    assert.match(liveSrc, /handleConfirmSendOrder[\s\S]{0,120}blockIfFrozenOrLocked\(\)/);
+    assert.match(liveSrc, /handleOpenWaiter[\s\S]{0,120}blockIfFrozenOrLocked\(\)/);
+    assert.match(liveSrc, /handleConfirmWaiterCall[\s\S]{0,120}blockIfFrozenOrLocked\(\)/);
+    assert.match(liveSrc, /handleConfirmBillRequest[\s\S]{0,120}blockIfFrozenOrLocked\(\)/);
   });
 });
 
