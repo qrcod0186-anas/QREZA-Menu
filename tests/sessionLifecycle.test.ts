@@ -3158,6 +3158,143 @@ describe('دورة حياة جلسة العميل الجديدة عبر get_cust
     (tickCb as () => void)();
     assert.deepEqual(navigated, [QREZA_HOME_PATH]);
   });
+
+  it('17. فقد أي حقل أساسي بصورة منفصلة مع lifecycle_status=open ينتج unconfirmed', () => {
+    const missingSession = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      invoice_status: 'open',
+      membership_status: 'active',
+      table_service_status: 'open',
+    });
+    assert.equal(missingSession.status, 'unconfirmed');
+
+    const missingInvoice = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      membership_status: 'active',
+      table_service_status: 'open',
+    });
+    assert.equal(missingInvoice.status, 'unconfirmed');
+
+    const missingMembership = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'open',
+      table_service_status: 'open',
+    });
+    assert.equal(missingMembership.status, 'unconfirmed');
+
+    const missingTableStatus = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'open',
+      membership_status: 'active',
+    });
+    assert.equal(missingTableStatus.status, 'unconfirmed');
+  });
+
+  it('18. قيم null والفارغة وغير المعروفة لأي حقل أساسي أو table_service_status تنتج unconfirmed', () => {
+    const cases: unknown[] = [
+      { lifecycle_status: 'open', session_status: null, invoice_status: 'open', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: '', invoice_status: 'open', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: '   ', invoice_status: 'open', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'pending', invoice_status: 'open', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: null, membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: '', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'bill_requested', membership_status: 'active', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: null, table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: '', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: 'open', table_service_status: 'open' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: 'active', table_service_status: null },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: 'active', table_service_status: '' },
+      { lifecycle_status: 'open', session_status: 'open', invoice_status: 'open', membership_status: 'active', table_service_status: 'maintenance' },
+    ];
+
+    for (const payload of cases) {
+      assert.equal(
+        parseCustomerSessionLifecycleResponse(payload).status,
+        'unconfirmed',
+        `Expected unconfirmed for ${JSON.stringify(payload)}`
+      );
+    }
+  });
+
+  it('19. جميع حالات الإغلاق الصريحة الثماني تعارض lifecycle_status=open وتنتج unconfirmed', () => {
+    const closedStates = [
+      'closed',
+      'ended',
+      'expired',
+      'revoked',
+      'paid',
+      'settled',
+      'finalized',
+      'inactive',
+    ];
+
+    for (const state of closedStates) {
+      assert.equal(
+        parseCustomerSessionLifecycleResponse({
+          lifecycle_status: 'open',
+          session_status: state,
+          invoice_status: 'open',
+          membership_status: 'active',
+          table_service_status: 'open',
+        }).status,
+        'unconfirmed',
+        `Expected unconfirmed for session_status=${state}`
+      );
+      assert.equal(
+        parseCustomerSessionLifecycleResponse({
+          lifecycle_status: 'open',
+          session_status: 'open',
+          invoice_status: state,
+          membership_status: 'active',
+          table_service_status: 'open',
+        }).status,
+        'unconfirmed',
+        `Expected unconfirmed for invoice_status=${state}`
+      );
+      assert.equal(
+        parseCustomerSessionLifecycleResponse({
+          lifecycle_status: 'open',
+          session_status: 'open',
+          invoice_status: 'open',
+          membership_status: state,
+          table_service_status: 'open',
+        }).status,
+        'unconfirmed',
+        `Expected unconfirmed for membership_status=${state}`
+      );
+    }
+  });
+
+  it('20. فحص table_service_status يتم بعد التحقق الأساسي: طاولة closed مع نقص/تعارض تُرجع unconfirmed ومع فتح مكتمل تُرجع table_closed', () => {
+    const validTableClosed = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'open',
+      membership_status: 'active',
+      table_service_status: 'closed',
+    });
+    assert.equal(validTableClosed.status, 'table_closed');
+
+    const missingInvoiceTableClosed = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      membership_status: 'active',
+      table_service_status: 'closed',
+    });
+    assert.equal(missingInvoiceTableClosed.status, 'unconfirmed');
+
+    const revokedMemberTableClosed = parseCustomerSessionLifecycleResponse({
+      lifecycle_status: 'open',
+      session_status: 'open',
+      invoice_status: 'open',
+      membership_status: 'revoked',
+      table_service_status: 'closed',
+    });
+    assert.equal(revokedMemberTableClosed.status, 'unconfirmed');
+  });
 });
 
 

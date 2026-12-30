@@ -79,12 +79,26 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
+const EXPLICIT_CLOSED_STATES = new Set([
+  'closed',
+  'ended',
+  'expired',
+  'revoked',
+  'paid',
+  'settled',
+  'finalized',
+  'inactive',
+]);
+
 /**
  * تحليل والتحقق من استجابة get_customer_session_lifecycle_v1.
- * - "open" فقط (مع عدم إغلاق الطاولة إداريًا) تعني جلسة مفتوحة.
+ * - "open" لا تُقبل إلا إذا كانت:
+ *   session_status = 'open' AND invoice_status = 'open' AND membership_status = 'active'
+ *   AND table_service_status = 'open'.
+ * - بعد تحقق الحالات الأساسية، إذا كانت table_service_status = 'closed' تُعاد 'table_closed'.
+ * - أي حقل مفقود أو null أو فارغ أو غير معروف أو متعارض مع حالات الإغلاق الصريحة ينتج 'unconfirmed'.
  * - "session_closed" و"invoice_closed" تعنيان انتهاء الجلسة.
  * - "invoice_missing" حالة غير محسومة تُجمّد الطلبات دون إغلاق مؤكد.
- * - أي قيمة غير معروفة أو ناقصة أو فارغة تُعامل كـ "unconfirmed".
  */
 export function parseCustomerSessionLifecycleResponse(
   rawData: unknown
@@ -138,7 +152,64 @@ export function parseCustomerSessionLifecycleResponse(
     };
   }
 
-  // طاولة مغلقة إداريًا بينما الجلسة ما زالت مفتوحة -> فصل صريح عن انتهاء الجلسة
+  // التحقق الصارم من الحالات الأساسية قبل فحص table_service_status أو قبول open
+  if (!sessionStatus || !invoiceStatus || !membershipStatus) {
+    return {
+      status: 'unconfirmed',
+      lifecycleStatus: 'open',
+      sessionStatus,
+      invoiceStatus,
+      membershipStatus,
+      tableServiceStatus,
+      errorMessage: 'Missing required lifecycle fields for open status',
+    };
+  }
+
+  if (
+    EXPLICIT_CLOSED_STATES.has(sessionStatus) ||
+    EXPLICIT_CLOSED_STATES.has(invoiceStatus) ||
+    EXPLICIT_CLOSED_STATES.has(membershipStatus)
+  ) {
+    return {
+      status: 'unconfirmed',
+      lifecycleStatus: 'open',
+      sessionStatus,
+      invoiceStatus,
+      membershipStatus,
+      tableServiceStatus,
+      errorMessage: 'Contradictory closed state alongside lifecycle_status=open',
+    };
+  }
+
+  if (
+    sessionStatus !== 'open' ||
+    invoiceStatus !== 'open' ||
+    membershipStatus !== 'active'
+  ) {
+    return {
+      status: 'unconfirmed',
+      lifecycleStatus: 'open',
+      sessionStatus,
+      invoiceStatus,
+      membershipStatus,
+      tableServiceStatus,
+      errorMessage: 'Core lifecycle fields do not confirm an open active session',
+    };
+  }
+
+  // فحص table_service_status فقط بعد التأكد من أن الجلسة والفاتورة مفتوحتان والعضوية active
+  if (!tableServiceStatus) {
+    return {
+      status: 'unconfirmed',
+      lifecycleStatus: 'open',
+      sessionStatus,
+      invoiceStatus,
+      membershipStatus,
+      tableServiceStatus,
+      errorMessage: 'Missing table_service_status for open lifecycle status',
+    };
+  }
+
   if (tableServiceStatus === 'closed') {
     return {
       status: 'table_closed',
@@ -150,15 +221,7 @@ export function parseCustomerSessionLifecycleResponse(
     };
   }
 
-  // رفض اعتبار الجلسة مفتوحة إذا تعارضت الحقول التفصيلية صراحةً مع lifecycle_status = 'open'
-  const closedSessionStates = new Set(['closed', 'ended', 'expired', 'revoked']);
-  const closedInvoiceStates = new Set(['closed', 'ended', 'expired', 'paid', 'settled', 'finalized']);
-  const revokedMembershipStates = new Set(['revoked', 'inactive', 'closed', 'ended']);
-  if (
-    (sessionStatus && closedSessionStates.has(sessionStatus)) ||
-    (invoiceStatus && closedInvoiceStates.has(invoiceStatus)) ||
-    (membershipStatus && revokedMembershipStates.has(membershipStatus))
-  ) {
+  if (tableServiceStatus !== 'open') {
     return {
       status: 'unconfirmed',
       lifecycleStatus: 'open',
@@ -166,7 +229,7 @@ export function parseCustomerSessionLifecycleResponse(
       invoiceStatus,
       membershipStatus,
       tableServiceStatus,
-      errorMessage: 'Contradictory open lifecycle status',
+      errorMessage: 'Unknown table_service_status for open lifecycle status',
     };
   }
 
