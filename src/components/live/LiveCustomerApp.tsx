@@ -38,6 +38,13 @@ import {
   type LifecycleFreezeState,
   type LifecycleMonitor,
 } from '../../services/sessionLifecycleService';
+import {
+  isOrderSubmissionBlockedBySubscription,
+  parseSubscriptionSnapshot,
+  resolveSubscriptionBlockState,
+  RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE,
+  type RestaurantSubscriptionBlockReason,
+} from '../../services/subscriptionService';
 import type { RealtimeCloseReason } from '../../services/realtimeService';
 import {
   createForcedExitCoordinator,
@@ -182,6 +189,8 @@ export function LiveCustomerApp({
     secondsLeft: 1 | 2 | 3;
   } | null>(null);
   const [lifecycleFreeze, setLifecycleFreeze] = useState<LifecycleFreezeState | null>(null);
+  const [subscriptionBlockReason, setSubscriptionBlockReason] =
+    useState<RestaurantSubscriptionBlockReason | null>(null);
   const [session, setSession] = useState<LiveTableSession | null>(null);
 
   const [categories, setCategories] = useState<MenuCategory[]>([]);
@@ -222,6 +231,7 @@ export function LiveCustomerApp({
   const lifecycleMonitorRef = useRef<LifecycleMonitor | null>(null);
   const isInteractionLockedRef = useRef(false);
   const lifecycleFreezeRef = useRef<LifecycleFreezeState | null>(null);
+  const subscriptionBlockRef = useRef<RestaurantSubscriptionBlockReason | null>(null);
   const activeSessionRef = useRef<LiveTableSession | null>(null);
   const prevMenuCountRef = useRef<number>(0);
   const closureVerifyInFlightRef = useRef<boolean>(false);
@@ -272,6 +282,8 @@ export function LiveCustomerApp({
     setIsOrderStatusOpen(false);
     setIsBillOpen(false);
     setIsWaiterOpen(false);
+    subscriptionBlockRef.current = null;
+    setSubscriptionBlockReason(null);
   }, []);
 
   const triggerForcedExitToHome = useCallback(
@@ -400,6 +412,21 @@ export function LiveCustomerApp({
         if (lifecycleFreezeRef.current !== null) {
           lifecycleFreezeRef.current = null;
           setLifecycleFreeze(null);
+        }
+        const incomingSub = parseSubscriptionSnapshot(
+          {
+            subscription_status: result.subscriptionStatus,
+            accepting_orders: result.acceptingOrders,
+          },
+          'lifecycle_payload'
+        );
+        const nextBlock = resolveSubscriptionBlockState(
+          subscriptionBlockRef.current,
+          incomingSub
+        );
+        if (nextBlock !== subscriptionBlockRef.current) {
+          subscriptionBlockRef.current = nextBlock;
+          setSubscriptionBlockReason(nextBlock);
         }
         return;
       }
@@ -738,6 +765,18 @@ export function LiveCustomerApp({
     }
 
     const active = result.session;
+    // قراءة حالة الاشتراك من استجابة الخادم إن وُجدت فقط (لا قيم افتراضية وهمية)
+    const initialSub = parseSubscriptionSnapshot(
+      {
+        subscription_status: active.subscriptionStatus,
+        accepting_orders: active.acceptingOrders,
+      },
+      'session_payload'
+    );
+    const initialSubBlock = resolveSubscriptionBlockState(null, initialSub);
+    subscriptionBlockRef.current = initialSubBlock;
+    setSubscriptionBlockReason(initialSubBlock);
+
     // تفعيل التجميد فورًا قبل إتاحة الواجهة بحالة ready ولا يُرفع إلا بأول تأكيد open من RPC
     const initialFreeze = createInitialLifecycleFreezeState();
     isInteractionLockedRef.current = false;
@@ -1145,6 +1184,10 @@ export function LiveCustomerApp({
 
   const handleConfirmSendOrder = async () => {
     if (blockIfFrozenOrLocked()) return;
+    if (isOrderSubmissionBlockedBySubscription(subscriptionBlockRef.current)) {
+      showToast(RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE, 'fa-circle-pause');
+      return;
+    }
     if (submittingLockRef.current || isSubmittingOrder) return;
     if (cart.length === 0) {
       showToast('لا يمكن إرسال طلب فارغ', 'fa-circle-exclamation');
@@ -1173,6 +1216,14 @@ export function LiveCustomerApp({
           exitCoordinatorRef.current?.hasTriggered() ||
           !epochControllerRef.current.isCurrent(token)
         ) {
+          return;
+        }
+        if (result.blockedBySubscription) {
+          const reason = result.subscriptionState ?? 'inactive';
+          subscriptionBlockRef.current = reason;
+          setSubscriptionBlockReason(reason);
+          // نحتفظ بالسلة ومفتاح idempotency ولا نغلق الجلسة ولا نلغي الطلبات القائمة
+          showToast(RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE, 'fa-circle-pause');
           return;
         }
         if (handleRpcErrorIfClosed(result.rpcError, session)) return;
@@ -1347,6 +1398,16 @@ export function LiveCustomerApp({
             </div>
           )}
 
+          {isOrderSubmissionBlockedBySubscription(subscriptionBlockReason) && (
+            <div
+              role="alert"
+              className="mx-4 mt-2 rounded-2xl border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 flex items-start gap-2.5 text-xs text-amber-200 leading-relaxed"
+            >
+              <i className="fa-solid fa-circle-pause text-amber-300 shrink-0 mt-0.5" />
+              <span>{RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE}</span>
+            </div>
+          )}
+
           <SearchBar
             value={searchQuery}
             onChange={setSearchQuery}
@@ -1423,6 +1484,8 @@ export function LiveCustomerApp({
         activeCouponCode={null}
         isSubmittingOrder={isSubmittingOrder}
         isLiveMode
+        subscriptionBlocked={isOrderSubmissionBlockedBySubscription(subscriptionBlockReason)}
+        subscriptionBlockedMessage={RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE}
         onClose={() => setIsCartOpen(false)}
         onChangeQty={handleChangeCartQty}
         onRemoveItem={handleRemoveCartItem}

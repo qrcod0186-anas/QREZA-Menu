@@ -1,4 +1,5 @@
 import { getSupabaseClient } from '../lib/supabase';
+import { parseSubscriptionSnapshot } from './subscriptionService';
 
 export const LIFECYCLE_POLL_INTERVAL_MS = 3000;
 export const LIFECYCLE_VERIFYING_USER_MESSAGE =
@@ -37,6 +38,8 @@ export interface CustomerSessionLifecycleResult {
   tableServiceStatus?: string;
   errorCode?: string;
   errorMessage?: string;
+  subscriptionStatus?: string;
+  acceptingOrders?: boolean;
 }
 
 export interface LifecycleFreezeState {
@@ -274,6 +277,8 @@ export function parseCustomerSessionLifecycleResponse(
     };
   }
 
+  const subscriptionSnapshot = parseSubscriptionSnapshot(obj, 'lifecycle_payload');
+
   return {
     status: 'open',
     lifecycleStatus: 'open',
@@ -281,6 +286,11 @@ export function parseCustomerSessionLifecycleResponse(
     invoiceStatus,
     membershipStatus,
     tableServiceStatus,
+    subscriptionStatus: subscriptionSnapshot.rawStatus,
+    acceptingOrders:
+      subscriptionSnapshot.acceptingOrders === null
+        ? undefined
+        : subscriptionSnapshot.acceptingOrders,
   };
 }
 

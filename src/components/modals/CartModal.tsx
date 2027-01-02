@@ -24,6 +24,8 @@ interface CartModalProps {
   onRemoveCoupon: () => void;
   onConfirmSendOrder: () => void;
   isLiveMode?: boolean;
+  subscriptionBlocked?: boolean;
+  subscriptionBlockedMessage?: string;
 }
 
 export function CartModal({
@@ -42,6 +44,8 @@ export function CartModal({
   onRemoveCoupon,
   onConfirmSendOrder,
   isLiveMode = false,
+  subscriptionBlocked = false,
+  subscriptionBlockedMessage,
 }: CartModalProps) {
   const [couponInput, setCouponInput] = useState(activeCouponCode ?? '');
 
@@ -248,14 +252,32 @@ export function CartModal({
               ج.م).
             </div>
           )}
+          {subscriptionBlocked && (
+            <div
+              role="alert"
+              className="text-[11px] text-amber-200 bg-amber-500/15 border border-amber-500/40 rounded-xl px-3 py-2.5 flex items-start gap-2 leading-relaxed"
+            >
+              <i className="fa-solid fa-circle-pause text-amber-300 shrink-0 mt-0.5" />
+              <span>
+                {subscriptionBlockedMessage ||
+                  'المطعم متوقف مؤقتًا عن استقبال الطلبات الجديدة حاليًا. تم الاحتفاظ بمحتويات السلة.'}
+              </span>
+            </div>
+          )}
           <button
             type="button"
-            disabled={isSubmittingOrder}
+            disabled={isSubmittingOrder || subscriptionBlocked}
             onClick={onConfirmSendOrder}
-            className="w-full mt-2 py-3 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-sm font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg disabled:opacity-60"
+            className="w-full mt-2 py-3 rounded-xl bg-gradient-to-l from-gold-dark to-gold text-obsidian text-sm font-extrabold hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            <i className="fa-solid fa-paper-plane" />
-            <span>{isSubmittingOrder ? 'جاري التسجيل...' : 'إرسال الطلب للمطبخ'}</span>
+            <i className={subscriptionBlocked ? 'fa-solid fa-circle-pause' : 'fa-solid fa-paper-plane'} />
+            <span>
+              {subscriptionBlocked
+                ? 'الطلبات الجديدة متوقفة مؤقتًا'
+                : isSubmittingOrder
+                  ? 'جاري التسجيل...'
+                  : 'إرسال الطلب للمطبخ'}
+            </span>
           </button>
         </div>
       </div>

@@ -2,6 +2,7 @@ import { ensureAnonymousAuth, getSupabaseClient, syncRealtimeAuth } from '../lib
 import type { CartItem } from '../types/menu';
 import type { LiveTableSession } from '../types/supabase';
 import { isValidUUID } from '../utils/uuid';
+import { parseSubscriptionSnapshot } from './subscriptionService';
 
 const SESSION_HINT_PREFIX = 'qreza_menu_session_hint_';
 const SESSION_ENDED_PREFIX = 'qreza_menu_session_ended_';
@@ -533,6 +534,8 @@ export function mapRpcSessionResponse(
         ? restaurantObj.is_open
         : undefined;
 
+  const subscriptionSnapshot = parseSubscriptionSnapshot(row, 'session_payload');
+
   return {
     sessionId,
     invoiceId,
@@ -552,6 +555,11 @@ export function mapRpcSessionResponse(
     bannerUrl,
     workingHours,
     isOpen: rawIsOpen,
+    subscriptionStatus: subscriptionSnapshot.rawStatus,
+    acceptingOrders:
+      subscriptionSnapshot.acceptingOrders === null
+        ? undefined
+        : subscriptionSnapshot.acceptingOrders,
   };
 }
 

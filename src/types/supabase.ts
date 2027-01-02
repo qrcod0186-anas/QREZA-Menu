@@ -17,6 +17,8 @@ export interface LiveTableSession {
   bannerUrl?: string;
   workingHours?: string;
   isOpen?: boolean;
+  subscriptionStatus?: string;
+  acceptingOrders?: boolean;
 }
 
 export type CustomerOrderDisplayStatus = 'sent' | 'accepted';
@@ -84,6 +86,8 @@ export interface SubmitOrderResult {
   invoiceId?: string;
   status?: string;
   duplicate?: boolean;
+  blockedBySubscription?: boolean;
+  subscriptionState?: 'expired' | 'inactive';
   error?: string;
   rpcError?: RpcErrorMetadata;
 }

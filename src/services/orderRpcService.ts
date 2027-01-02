@@ -11,6 +11,10 @@ import type {
   SubmitOrderResult,
 } from '../types/supabase';
 import { isValidUUID } from '../utils/uuid';
+import {
+  classifySubscriptionBlockedError,
+  RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE,
+} from './subscriptionService';
 
 export const CUSTOMER_STATUS_LABEL: Record<CustomerOrderDisplayStatus, string> = {
   sent: 'تم إرسال الطلب',
@@ -400,7 +404,8 @@ function extractCooldownSeconds(message: string): number | undefined {
 export async function submitOrderBatch(
   sessionId: string,
   idempotencyKey: string,
-  cart: CartItem[]
+  cart: CartItem[],
+  rpcOverride?: RpcCaller
 ): Promise<SubmitOrderResult> {
   if (!sessionId.trim()) {
     return { success: false, error: 'جلسة الطاولة غير نشطة.' };
@@ -412,20 +417,37 @@ export async function submitOrderBatch(
     return { success: false, error: 'لا يمكن إرسال طلب فارغ.' };
   }
 
-  const client = getSupabaseClient();
+  const rpcFn: RpcCaller =
+    rpcOverride ??
+    (async (fn, args) => {
+      const client = getSupabaseClient();
+      const { data, error } = await client.rpc(fn, args);
+      return { data, error };
+    });
   const payloadItems = buildSubmitOrderItemsPayload(cart);
 
-  const { data, error } = await client.rpc('submit_customer_order_batch_v1', {
+  const { data, error } = await rpcFn('submit_customer_order_batch_v1', {
     p_session_id: sessionId,
     p_idempotency_key: idempotencyKey,
     p_items: payloadItems,
   });
 
   if (error) {
+    const metadata = toRpcErrorMetadata(error);
+    const subscriptionState = classifySubscriptionBlockedError(metadata);
+    if (subscriptionState) {
+      return {
+        success: false,
+        blockedBySubscription: true,
+        subscriptionState,
+        error: RESTAURANT_SUBSCRIPTION_PAUSED_MESSAGE,
+        rpcError: metadata,
+      };
+    }
     return {
       success: false,
-      error: error.message || 'تعذر إرسال الطلب إلى الخادم. حاول مجدداً.',
-      rpcError: toRpcErrorMetadata(error),
+      error: String(error.message || 'تعذر إرسال الطلب إلى الخادم. حاول مجدداً.'),
+      rpcError: metadata,
     };
   }
 
